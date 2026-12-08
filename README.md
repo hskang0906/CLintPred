@@ -1,29 +1,18 @@
 # CLintPred — clearance_ft
 
-화합물 구조와 단백질 정보를 이용한 내재 청소율(간 효소가 약물을 제거하는 능력) 예측 코드.
-현재 `clearance_ft` 폴더 기준의 예측·학습 코드 백업.
+화합물 구조와 단백질 정보를 이용한 내재 청소율(간 효소가 약물을 제거하는 능력) 예측.
+PyTorch 모델과 Hugging Face `Trainer`(학습·평가 실행 도구) 사용; PyTorch Lightning 의존성 제거.
 
-## 파일 구성
+## 실행 환경
 
-| 경로 | 역할 |
-| --- | --- |
-| `main_prediction.py` | 모델 불러오기, 단일 화합물 예측, 결과 역변환 |
-| `main_trainer.py` | 학습과 평가 결과 저장 흐름 |
-| `modules/` | 약물·단백질 모델과 데이터 읽기 |
-| `utils/` | 데이터 전처리, 평가 지표, 그림 저장 |
-| `config/0_predict.json` | 예측용 모델·입력 길이·실행 설정 |
-| `config/1_config_train.json` | 학습 설정 |
-| `config/1_config_sweep.json` | 여러 학습 설정 후보 |
-| `checkpoint/*_hparams.json` | 저장된 가중치에 맞는 모델 구성 |
-| `_data_merging.ipynb` | 데이터 병합 작업 노트 |
-| `requirement.txt` | 실행 코드에서 사용하는 외부 패키지 목록 |
+- 사용 환경: `conda create -n clearance python=3.12 -y && conda activate clearance` (`/home/dev/miniconda3/envs/clearance/bin/python`, Python 3.12).
+- PyTorch `2.9.1+cu126`, Transformers `5.5.0`, Accelerate `1.13.0`; 패키지 목록은 `requirement.txt`.
+- 검증 장치: NVIDIA RTX A6000, 드라이버 `580.126.09`의 CUDA 표시 `13.0` (이전 `535.288.01`/CUDA `12.2` 환경에서도 검증됨).
+- PyTorch 내장 CUDA(그래픽 처리 장치용 계산 환경)는 **12.6**이며 12.2로 빌드한 패키지가 아님. NVIDIA의 CUDA 12.x 버전 간 호환 기능을 이용하여 현재 드라이버에서 실행.
+- 현재 환경에서 GPU(그래픽 처리 장치) 계산·역전파·최소 학습·평가 확인. 새 CUDA 기능이나 다른 장치까지 호환성을 보장하는 결과는 아님.
+- [PyTorch 공식 설치 조합](https://pytorch.org/get-started/previous-versions/), [NVIDIA 버전 간 호환 안내](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
 
-기존 구성 유지: `modules/`는 모델, `utils/`는 전처리·평가·그림 저장 역할로 분리.
-`checkpoint/`와 `dataset/`는 코드에서 사용하는 상대 경로이므로 실행 전 해당 위치에 별도 파일 준비.
-
-## 설치
-
-내부 코드에서 `clearance_ft` 이름으로 서로를 불러오므로 단독 사용 시에도 해당 이름으로 복제.
+단독 설치 시 Python 3.12 환경에서 실행:
 
 ```bash
 git clone https://github.com/hskang0906/CLintPred.git clearance_ft
@@ -31,65 +20,86 @@ cd clearance_ft
 python -m pip install -r requirement.txt
 ```
 
-- 기존 `pytorch-lightning==1.8.4` 유지: 학습 코드에서 `strategy='dp'`(여러 그래픽 처리 장치에 계산을 나누는 방식)와 이전 버전의 학습 종료 처리 방식 사용.
-- `torch>=1.13`: `torch.load(..., weights_only=True)`(저장된 가중치만 읽는 옵션) 사용 기준.
-- Python·CUDA(그래픽 처리 장치용 계산 환경)·나머지 패키지의 전체 버전 조합은 미검증. `requirement.txt`는 모든 버전을 고정한 환경 파일이 아닌 직접 의존 패키지 목록.
-- 새 약물·단백질 결합값 계산 경로는 `accelerator='gpu'`(그래픽 처리 장치 사용)로 고정. 해당 경로 실행 시 호환되는 NVIDIA 장치와 PyTorch 환경 필요.
-- Kaleido(그림 파일 생성 도구) 1.x 사용 시 Chrome 또는 Chromium 별도 필요: [공식 그림 저장 안내](https://plotly.com/python/static-image-export/).
+## 구성
 
-## 별도 준비 파일
-
-가중치와 데이터 파일은 저장소에 미포함.
-
-| 위치 | 필요한 내용 |
+| 경로 | 역할 |
 | --- | --- |
-| `checkpoint/biomarker.pt` | 약물·단백질 결합 예측 가중치 |
-| `checkpoint/main.pt` | 청소율 예측 가중치 |
-| `checkpoint/biomarker_hparams.json` | 결합 예측 모델 구성; 저장소에 포함 |
-| `checkpoint/main_hparams.json` | 청소율 모델 구성; 저장소에 포함 |
-| `dataset/liver_aas.csv` | 단백질 기준 데이터; `name`, `aas`, `type` 열 필요 |
-| `dataset/<train_dataType>/train.csv` | 학습용 화합물 데이터; 학습 시 필요 |
+| `main_trainer.py` | 학습 명령 입력 |
+| `main_prediction.py` | 예측 명령 입력, 기존 외부 호출 함수 제공 |
+| `modules/training.py` | 학습 설정·실행·평가, 전처리, `.pt` 저장·복원·학습 재개 |
+| `modules/prediction.py` | 기존 가중치 읽기, 결합값·청소율 두 단계 예측 |
+| `modules/clearance.py` | 세 가지 청소율 모델 구성 |
+| `modules/biomarker.py` | 약물·단백질 결합값 예측 모델 |
+| `modules/models.py` | 공통 계산 층·중간값 변환·모델 출력 |
+| `modules/dataloader.py` | 입력 데이터와 묶음별 길이 맞춤 |
+| `config/` | 학습·예측 설정 |
+| `checkpoint/` | 별도 준비 가중치와 모델 구성 |
+| `utils/` | 기존 전처리·평가·그림 저장 보조 기능 |
 
-- 가중치·모델 구성·단백질 순서의 일치 필요. 현재 청소율 모델 구성의 `feature_length`(추가 입력값 개수)는 31.
-- 화합물 학습 데이터의 기본 열: `SMILES`(분자 구조 문자열), `Clint`(청소율 정답값).
-- 추가 입력값 사용 시 `utils/preprocess.py`에 정의된 물성 열도 필요.
-- 모델 식별자: `seyonec/PubChem10M_SMILES_BPE_450k`, `Rostlab/prot_bert_bfd`. Hugging Face에서 읽는 토크나이저(문자열을 모델 입력용 숫자로 바꾸는 도구)·모델 설정은 인터넷 연결 또는 기존 로컬 저장본 필요.
+기존 폴더 구성 유지. 기존 DataModule(학습 단계별 데이터 관리 객체)은 입력 데이터 객체와 Trainer의 데이터 읽기 기능으로 대체.
 
-## 함수 호출로 예측
+## 학습
 
-위 파일과 실행 환경 준비 후 저장소 폴더에서 실행. 상위 폴더를 Python 검색 경로에 추가하여 내부 `clearance_ft` 참조 지원.
+저장소 이름을 `clearance_ft`로 유지하고 상위 폴더를 Python 검색 경로에 추가.
 
 ```bash
-PYTHONPATH="$(dirname "$PWD")${PYTHONPATH:+:$PYTHONPATH}" python - <<'PY'
-from clearance_ft.main_prediction import load_clearance_models, run_clearance
-
-models = load_clearance_models()
-result = run_clearance("CCO", preloaded_models=models, output_dir="./results")
-print(result)
-PY
+CUDA_VISIBLE_DEVICES=5 PYTHONPATH="$(dirname "$PWD")${PYTHONPATH:+:$PYTHONPATH}" \
+python -m clearance_ft.main_trainer --config config/1_config_train.json
 ```
 
-- `load_clearance_models()`는 `config/0_predict.json`과 모델 구성 파일을 읽으며 인자 없이 호출.
-- `run_clearance()`는 `SMILES`(분자 구조 문자열), `predict`(예측 청소율), `Clint`(동일 예측값) 열을 가진 표 반환. 표 파일 저장은 호출 측에서 수행.
-- `run_clearance()`에서 `expm1`(로그 변환된 값을 원래 크기로 되돌리는 계산) 적용.
-- `output_dir`는 중간 결합 예측값 저장 위치 지정; 최종 표 자동 저장 인자는 아님.
+- `CUDA_VISIBLE_DEVICES`: 사용할 실제 장치 번호; 설정의 `device`는 `cuda` 또는 `cpu`.
+- `precision`(계산 정밀도): `fp32`, `fp16`, `bf16`. `batch_size`는 장치당 학습 입력 수, `eval_batch_size`는 장치당 평가 입력 수, `gradient_accumulation_steps`는 여러 묶음의 기울기를 모아 갱신할 횟수.
+- 학습 원본: `data_folder/train_dataType/train_file` (`config/1_config_train.json` 기본값은 `train_dataType=""`, `./dataset/train.csv`); 기본 열은 `SMILES`(분자 구조 문자열), `Clint`(청소율 정답값). 추가 물성 입력은 `utils/preprocess.py`의 열 정의 참조. `--config`는 현재 작업 디렉터리 또는 `clearance_ft/` 기준 상대 경로를 모두 지원.
+- `affinity_file` 지정 시 분자별 결합값 표 재사용; 첫 열 `SMILES`(분자 구조 문자열), 나머지는 단백질별 값. 지정하지 않으면 별도 준비한 결합 예측 모델로 계산.
+- 같은 분자가 학습·검증·평가에 겹치지 않도록 분리. 값의 범위를 맞추는 기준은 학습 묶음에서만 계산하고 검증·평가에 재사용. 데이터 복제는 학습 묶음에만 적용.
+- 정답값은 `log1p`(값에 1을 더한 뒤 로그 계산)로 변환. 전처리의 `scale`은 추가 입력값에만 적용.
+- `model_type`: `mlp`(여러 층의 계산으로 값 예측), `encoder`(입력 간 관계를 종합), `decoder`(분자와 추가 입력의 관계를 계산).
+- `model_settings`에서 모델 구성 변경 가능. `chem_config`·`feature_config`는 Transformers 모델 설정 사전, `initialize_pretrained`는 기존 학습 가중치로 초기화할지 지정. 뒤의 두 모델은 `num_heads`(관계 계산을 나눌 수), `num_layers`(계산 층수)도 지원.
+- `config/1_config_sweep.json`은 여러 설정 후보를 기록한 참고 파일이며 직접 학습 입력은 단일 값의 `config/1_config_train.json` 사용.
 
-## 현재 실행 경로의 제약
+학습 재개:
 
-- `main_prediction.py` 직접 실행 경로: 인자를 받지 않는 `load_clearance_models()`에 설정을 전달하고 입력 분자도 `None`으로 전달. 현재 상태에서는 위 함수 호출 경로 사용.
-- `main_trainer.py`: 실제 설정 읽기 경로는 `config/1_config_train.json`으로 고정; `--config`는 읽을 설정 파일을 변경하지 않음.
-- 학습 코드의 `predict_Biomarker()` 호출 인자 수가 정의와 불일치. 결합 예측값을 새로 생성하는 학습 경로는 수정 필요.
-- 학습 후 평가 호출이 주석 처리된 상태에서 평가 결과를 참조하므로 현재 학습 스크립트의 전체 완료는 보장되지 않음.
-- 문서 수정 과정에서 패키지 설치·실제 모델 예측·학습은 수행하지 않음. 실행 시간·메모리 사용량도 미검증.
+```bash
+CUDA_VISIBLE_DEVICES=5 PYTHONPATH="$(dirname "$PWD")${PYTHONPATH:+:$PYTHONPATH}" \
+python -m clearance_ft.main_trainer --config config/1_config_train.json \
+  --resume_from_checkpoint results/clearance_trainer/checkpoint-100
+```
 
-## 백업 제외 범위
+## 저장 형식
 
-- 모델 가중치·직렬화 파일(저장된 모델 객체), 데이터셋(학습·평가용 데이터 파일).
-- `fedavg` 관련 파일, `report/`, `reports/`, `log/`, `logs/`, `lightning_logs/`, `results/`.
-- 실행 중 생성된 Python 임시 파일과 로컬 환경 변수 파일.
-- 제외 규칙: `.gitignore`. 과거 Git 이력에 이미 포함된 데이터는 최신 파일 목록에서 제외되더라도 이전 이력에 잔존.
+- 학습 중 저장: `output_dir/checkpoint-<step>/model.pt`, `model_hparams.json`, 학습 상태·갱신 계산 상태 파일. 전체 재개에는 해당 폴더 필요.
+- 최종 가중치: `output_dir/main.pt`. 검증 손실이 가장 작은 저장본을 복원한 후 내보내기.
+- 모델 구성: `main_hparams.json`. 모델 내부 구성도 포함하여 같은 형태로 다시 생성 가능.
+- 전처리 기준: `preprocessing.json`. 입력 열 순서와 학습에서 계산한 변환 기준 포함.
+- 결과: `predictions.csv`, `metrics.json`, 각 데이터 분리 목록, `config_snapshot.json`, `environment.json`.
+- `.pt`는 `state_dict`(모델 계산에 쓰이는 가중치 목록)만 저장. 모델 객체 전체는 저장하지 않음.
+- `metrics.json`의 지표는 로그 변환된 값 기준이며 `predictions.csv`는 원래 크기로 복원한 값.
 
-## 패키지 근거
+결합 예측 모델도 `modules/training.py`의 `run_training()` 사용 가능. `BiomarkerDataset`(분자·단백질 쌍 입력 객체)에 정답값을 분자 우선·단백질 순서로 제공. 저장은 같은 모듈의 `save_pt_model()` 사용.
 
-- [PyTorch 1.13.0 가중치 읽기 구현](https://github.com/pytorch/pytorch/blob/v1.13.0/torch/serialization.py)
-- [PyTorch Lightning 1.8.4 공식 의존 패키지](https://github.com/Lightning-AI/lightning/blob/1.8.4/requirements/pytorch/base.txt)
+## 예측
+
+별도 준비 파일: `checkpoint/biomarker.pt`, `checkpoint/main.pt`, `dataset/liver_aas.csv`.
+단백질 표에는 `name`, `aas`, `type` 열 필요. 가중치·모델 구성·단백질 순서의 일치 필요.
+
+```bash
+CUDA_VISIBLE_DEVICES=5 PYTHONPATH="$(dirname "$PWD")${PYTHONPATH:+:$PYTHONPATH}" \
+python -m clearance_ft.main_prediction --smiles CCO --config config/0_predict.json --output_dir ./results
+```
+
+- 기본 구성은 기존 `checkpoint/*_hparams.json`과 `.pt` 가중치 사용.
+- 새 학습 결과 사용 시 예측 설정에 `clearance_checkpoint`, `clearance_hparams`, `preprocessing_file`을 각각 새 `main.pt`, `main_hparams.json`, `preprocessing.json` 경로로 지정.
+- 필요 시 `biomarker_checkpoint`·`biomarker_hparams`도 지정. 설정 안의 상대 경로는 저장소 기준.
+- 단일 분자 예측은 `feature_type=default` 지원; 별도 물성 입력이 필요한 설정은 표 입력 경로 필요.
+- 기존 외부 호출 유지: `load_clearance_models()`, `run_clearance(input_smiles, preloaded_models, output_dir=None)`. `run_clearance()`는 비어 있지 않은 단일 `str` SMILES만 허용(배치/리스트 미지원).
+- 레거시 `utils/plot.py`의 정적 이미지 내보내기(`kaleido==1.2.0`)는 시스템에 Chrome/Chromium 실행 파일이 있을 때 동작.
+- 반환 열: `SMILES`(분자 구조 문자열), `predict`(원래 크기의 청소율 예측값), `Clint`(같은 예측값). `output_dir`를 지정하면 중간 결합값도 저장.
+- 입력 길이는 `chem_max`, `prot_max`를 넘으면 자르며, 각 묶음의 최대 길이에 맞춰 빈 위치 추가.
+
+## 검증·백업 범위
+
+- 작은 모델로 GPU 학습·평가, `.pt` 복원 후 예측 일치, 학습 재개, 두 단계 예측 경로 검증.
+- 기존 실제 `biomarker.pt`·`main.pt`의 가중치 목록 엄격 일치와 단일 분자 GPU 예측 성공.
+- 기존 `main_hparams.json`의 입력 수 표기는 31이나 로컬 단백질 표는 23행. 기존 모델은 입력 수를 고정하지 않으므로 해당 동작 유지. 새 학습 결과는 `preprocessing.json`의 열 순서로 검증.
+- 작은 모델 반복 예측의 시간과 장치 메모리 변화 확인. 전체 학습 품질·장시간 실행·메모리 부족 문제의 해결은 검증 범위에서 제외.
+- 가중치·데이터셋(학습·평가 데이터)·`fedavg`·보고서·로그·결과물은 기존 `.gitignore`에 따라 백업 제외.

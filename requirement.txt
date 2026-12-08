@@ -1,17 +1,13 @@
-# Direct dependencies of the current Python sources; not a validated lock file.
-# Preserve the existing Lightning version for legacy training hooks.
-torch>=1.13
-pytorch-lightning==1.8.4
-transformers
-numpy
-pandas
-scikit-learn
-easydict
+# Verified GPU environment: Python 3.12, NVIDIA driver 535.288.01 (CUDA 12.2).
+# CUDA 12.6 runtime uses NVIDIA CUDA 12.x minor-version compatibility.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.9.1+cu126
+transformers==5.5.0
+accelerate==1.13.0
+numpy==2.4.4
+pandas==3.0.2
+scikit-learn==1.8.0
 
-# Training logs and experiment tracking
-tensorboard
-wandb
-
-# Plot generation and static image export
-plotly
-kaleido
+# Optional legacy plot export (utils/plot.py)
+plotly==6.6.0
+kaleido==1.2.0

@@ -1,244 +1,184 @@
-import os
-import pandas as pd
+## -- 모델 입력 준비와 묶음별 길이 맞춤 -- ##
+
 import numpy as np
-
-from typing import Optional
-from itertools import cycle, product
-
 import torch
-from torch.utils.data import Dataset, DataLoader
-
-import pytorch_lightning as pl
-from pytorch_lightning.utilities.types import EVAL_DATALOADERS
-
-from sklearn.model_selection import KFold
-
-from dataclasses import dataclass
+from torch.utils.data import Dataset
+from transformers import AutoTokenizer, BertTokenizer
+from transformers.utils import cached_file
 
 
-class BiomakerDataset(Dataset):
-    def __init__(self, chem_obj, prot_obj):
-        self.pair_ids, self.pair_mask = self.make_pairset(chem_obj, prot_obj)
+# 모델이 사용하는 입력 변환 도구 준비
+def build_tokenizer(model_name):
+    ## -- 단백질 모델의 원본 단어 목록 사용 -- ##
+    if model_name == "Rostlab/prot_bert_bfd":
+        # 원본 저장소에서 제공하는 단어 목록 파일 읽기
+        path = cached_file(model_name, "vocab.txt")
 
-    def make_pairset(self, chem_obj, prot_obj):
-        chem_ids = list(range(len(chem_obj["input_ids"])))
-        marked_chem_obj = list(zip(chem_ids, chem_obj["input_ids"]))
+        with open(path, encoding="utf-8") as file:
+            vocab = {
+                token.rstrip("\n"): index
+                for index, token in enumerate(file)
+            }
 
-        pair_ids = list(product(*[marked_chem_obj, prot_obj["input_ids"]]))
-        pair_mask = list(product(*[chem_obj["attention_mask"], prot_obj["attention_mask"]]))
+        # 단백질 기호의 대소문자를 유지하여 번호 변환
+        return BertTokenizer(vocab=vocab, do_lower_case=False)
 
-        return pair_ids, pair_mask
-        
+    ## -- 그 밖의 모델은 저장소의 입력 변환 설정 사용 -- ##
+    return AutoTokenizer.from_pretrained(model_name)
+
+
+## -- 분자별 청소율 예측에 필요한 입력 관리 -- ##
+class ClearanceDataset(Dataset):
+    # 분자 구조를 번호로 바꾸고 정답·추가 수치와 연결
+    def __init__(self, tokenizer, smiles, max_length, labels=None, features=None):
+        ## -- 긴 입력만 자르고 빈 위치 추가는 묶음을 만들 때 수행 -- ##
+        self.encodings = tokenizer(
+            # 모델이 받을 수 있는 길이를 넘는 뒷부분 제외
+            list(smiles), truncation=True,
+            # 개별 저장 단계에서는 길이를 맞추지 않기
+            max_length=max_length, padding=False,
+        )
+
+        ## -- 정답과 추가 수치를 모델 계산용 실수 배열로 보관 -- ##
+        self.labels = (
+            None
+            if labels is None
+            else torch.tensor(np.asarray(labels), dtype=torch.float32)
+        )
+        self.features = (
+            None
+            if features is None
+            else torch.tensor(np.asarray(features), dtype=torch.float32)
+        )
+
+        ## -- 분자 입력과 나머지 값의 행 수 일치 확인 -- ##
+        for values in (self.labels, self.features):
+            if values is not None and len(values) != len(self):
+                raise ValueError("Inputs, labels and features must have the same row count")
+
+        # 추가 수치는 분자별 한 행으로 구성된 표만 허용
+        if self.features is not None and self.features.ndim != 2:
+            raise ValueError("Features must be a two-dimensional array")
+
+    # 학습 도구에 전체 분자 입력 수 제공
     def __len__(self):
-        return len(self.pair_ids)
+        return len(self.encodings["input_ids"])
 
-    def __getitem__(self, idx):
-        ids = self.pair_ids[idx][0][0]
-        chem_obj = {"input_ids" : self.pair_ids[idx][0][1], "attention_mask": self.pair_mask[idx][0]}
-        prot_obj = {"input_ids" : self.pair_ids[idx][1], "attention_mask": self.pair_mask[idx][1]}
+    # 지정한 분자의 구조·정답·추가 수치를 한 입력으로 반환
+    def __getitem__(self, index):
+        ## -- 모델에서 사용하는 입력 번호와 유효 위치만 선택 -- ##
+        item = {
+            key: values[index]
+            for key, values in self.encodings.items()
+            if key in {"input_ids", "attention_mask"}
+        }
 
-        return ids, chem_obj, prot_obj
+        ## -- 제공된 값만 연결하여 학습과 예측에서 함께 사용 -- ##
+        if self.labels is not None:
+            item["labels"] = self.labels[index]
 
+        if self.features is not None:
+            item["features"] = self.features[index]
 
-class BiomakerDataModule(pl.LightningDataModule):
-    def __init__(self, chem_obj:pd.DataFrame, prot_obj:pd.DataFrame,
-                 config):
-        super().__init__()
-        self.num_seed = config.num_seed
-
-        self.chem_obj = chem_obj
-        self.prot_obj = prot_obj
-
-        self.batch_size = config.batch_size
-        self.num_workers = config.num_workers
-
-        self.df_prepared = False
-    
-    def setup(self, stage: str) -> None:
-        # load the data
-        self.predict_dataset = BiomakerDataset(self.chem_obj, self.prot_obj)
-
-    def predict_dataloader(self) -> EVAL_DATALOADERS:
-        return DataLoader(self.predict_dataset, batch_size=self.batch_size, num_workers=self.num_workers)
-    
+        return item
 
 
-@dataclass
-class clearanceDataset(Dataset):
-    def __init__(self, data, labels = None, features = None):
-        self.data = data
-        self.labels = labels
-        self.features = features
+## -- 모든 분자·단백질 조합을 복제하지 않고 관리 -- ##
+class BiomarkerDataset(Dataset):
+    # 분자와 단백질 입력을 따로 보관하고 조합 순서 정의
+    def __init__(self,
+        chem_tokenizer, prot_tokenizer,
+        smiles, sequences,
+        chem_max, prot_max,  # 분자·단백질 입력의 최대 길이
+        labels=None,
+    ):
+        ## -- 분자 구조와 단백질 서열을 각각 한 번만 번호로 변환 -- ##
+        self.chem = chem_tokenizer(
+            # 모델이 받을 수 있는 길이를 넘는 뒷부분 제외
+            list(smiles), truncation=True,
+            # 개별 저장 단계에서는 길이를 맞추지 않기
+            max_length=chem_max, padding=False,
+        )
+        self.prot = prot_tokenizer(
+            # 모델이 받을 수 있는 길이를 넘는 뒷부분 제외
+            list(sequences), truncation=True,
+            # 개별 저장 단계에서는 길이를 맞추지 않기
+            max_length=prot_max, padding=False,
+        )
 
+        ## -- 분자 하나와 연결할 단백질 수 확인 -- ##
+        self.protein_count = len(self.prot["input_ids"])
+
+        if not self.protein_count:
+            raise ValueError("At least one protein reference is required")
+
+        ## -- 조합 순서에 맞춰 학습용 정답을 일렬로 보관 -- ##
+        self.labels = (
+            None
+            if labels is None
+            else torch.tensor(np.asarray(labels), dtype=torch.float32).reshape(-1)
+        )
+
+        # 분자 우선·단백질 순서의 전체 조합 수와 정답 수 일치 확인
+        if self.labels is not None and len(self.labels) != len(self):
+            raise ValueError("Affinity labels must match compound-major/protein-minor pairs")
+
+    # 분자 수와 단백질 수의 곱으로 전체 조합 수 제공
     def __len__(self):
-        return len(self.data["input_ids"])
+        return len(self.chem["input_ids"]) * self.protein_count
 
-    def __getitem__(self, idx):
-        data = {"input_ids": self.data["input_ids"][idx], 
-                "attention_mask": self.data["attention_mask"][idx]}
-        
-        if self.features is not None and self.labels is not None:
-            labels = self.labels[idx]
-            features = self.features[idx]
-            return data, labels, features
-        elif self.features is not None:
-            features = self.features[idx]
-            return data, features
-        elif self.labels is not None:
-            labels = self.labels[idx]
-            return data, labels
-        else:
-            return data
-        
+    # 전체 조합 번호에서 필요한 분자·단백질 한 쌍만 선택
+    def __getitem__(self, index):
+        ## -- 조합을 복제하지 않고 나눗셈으로 각 입력 위치 계산 -- ##
+        chem_index, prot_index = divmod(index, self.protein_count)
 
-class clearanceDatamodule(pl.LightningDataModule):
-    def __init__(self, chem_tokenizer, config,
-                 df_trainData=None, df_testData=None, df_predictData=None,
-                 df_trainLabel=None, df_testLabel=None, df_predictLabel=None,
-                 train_scaler=None, test_scaler=None, predict_scaler=None,
-                 df_trainfeatures=None, df_testfeatures=None, df_predictfeatures=None):
-        super().__init__()
-        self.chem_tok = chem_tokenizer
-        
-        self.max_length = config.chem_max
-        self.batch_size = config.batch_size
-        self.num_workers = config.num_workers
+        ## -- 같은 분자와 단백질의 입력 번호·유효 위치 연결 -- ##
+        item = {
+            key: self.chem[key][chem_index]
+            for key in ("input_ids", "attention_mask")
+        }
+        item.update({
+            "prot_" + key: self.prot[key][prot_index]
+            for key in ("input_ids", "attention_mask")
+        })
 
-        self.df_trainData, self.df_testData, self.df_predictData = df_trainData, df_testData, df_predictData
-        self.df_trainLabel, self.df_testLabel, self.df_predictLabel = df_trainLabel, df_testLabel, df_predictLabel
-        self.train_scaler, self.test_scaler, self.predict_scaler = train_scaler, test_scaler, predict_scaler
-        
-        self.df_trainfeatures, self.df_testfeatures, self.df_predictfeatures = df_trainfeatures, df_testfeatures, df_predictfeatures
-        
-        self.is_load_file = False
+        # 정답을 제공한 학습 입력에만 정답값 추가
+        if self.labels is not None:
+            item["labels"] = self.labels[index]
 
-    def prepare_data(self):
-        if not self.is_load_file:
-            if self.df_trainData is not None:
-                train_set = np.array(self.df_trainData["SMILES"]).tolist()
-                self.train_pos = int(len(self.df_trainData) * 0.8)
-                self.train_obj = self.chem_tok(train_set[:self.train_pos], padding='max_length', 
-                                max_length=self.max_length, truncation=True, return_tensors="pt")
-                self.valid_obj = self.chem_tok(train_set[self.train_pos:], padding='max_length', 
-                                max_length=self.max_length, truncation=True, return_tensors="pt")
-                self.train_label = torch.from_numpy(np.array(self.df_trainLabel[:self.train_pos])) 
-                self.valid_label = torch.from_numpy(np.array(self.df_trainLabel[self.train_pos:]))
-                self.train_features = torch.from_numpy(np.array(self.df_trainfeatures[:self.train_pos])) if self.df_trainfeatures is not None else None
-                self.valid_features = torch.from_numpy(np.array(self.df_trainfeatures[self.train_pos:])) if self.df_trainfeatures is not None else None
-            
-            if self.df_testData is not None:
-                test_set = np.array(self.df_testData["SMILES"]).tolist()
-                self.test_obj = self.chem_tok(test_set, padding='max_length', 
-                                max_length=self.max_length, truncation=True, return_tensors="pt")
-                self.test_label = torch.from_numpy(np.array(self.df_testLabel))
-                self.test_features = torch.from_numpy(np.array(self.df_testfeatures)) if self.df_testfeatures is not None else None
+        return item
 
-            if self.df_predictData is not None:
-                predict_set = np.array(self.df_predictData["SMILES"]).tolist()
-                self.predict_obj = self.chem_tok(predict_set, padding='max_length', 
-                                max_length=self.max_length, truncation=True, return_tensors="pt")
-                self.predict_label = torch.from_numpy(np.array(self.df_predictLabel)) if self.df_predictLabel is not None else None
-                self.predict_features = torch.from_numpy(np.array(self.df_predictfeatures)) if self.df_predictfeatures is not None else None
 
-            self.is_load_file = True
+## -- 서로 다른 길이의 입력을 한 계산 묶음으로 구성 -- ##
+class ClearanceCollator:
+    # 분자와 단백질의 길이 맞춤에 사용할 도구 보관
+    def __init__(self, tokenizer, prot_tokenizer=None):
+        self.tokenizer = tokenizer
+        self.prot_tokenizer = prot_tokenizer
 
-    def setup(self, stage: Optional[str] = None) -> None:
-        if stage == 'fit' or stage is None:
-            if self.df_trainData is not None:
-                self.train_dataset = clearanceDataset(self.train_obj, self.train_label, self.train_features)
-            if self.df_trainData is not None:
-                self.valid_dataset = clearanceDataset(self.valid_obj, self.valid_label, self.valid_features)
-        
-        if self.df_testData is not None:
-            self.test_dataset = clearanceDataset(self.test_obj, self.test_label, self.test_features)
+    # 각 묶음의 가장 긴 입력에 맞춰 빈 위치 추가
+    def __call__(self, items):
+        ## -- 분자 입력의 길이를 맞추고 계산용 배열로 변환 -- ##
+        keys = ("input_ids", "attention_mask")
 
-        if stage == 'predict' or stage is None:
-            if self.df_predictData is not None:
-                self.pred_dataset = clearanceDataset(self.predict_obj, self.predict_label, self.predict_features)
+        batch = dict(self.tokenizer.pad(
+            # 길이 맞춤이 끝난 값을 모델 계산용 배열로 변환
+            [{key: item[key] for key in keys} for item in items], return_tensors="pt",
+        ))
 
-    def train_dataloader(self):
-        if self.df_trainData is not None:
-            return DataLoader(self.train_dataset, batch_size=self.batch_size, num_workers=self.num_workers, shuffle=True)
-        return None
+        ## -- 결합값 예측에 필요한 단백질 입력을 별도로 길이 맞춤 -- ##
+        if self.prot_tokenizer is not None:
+            protein = self.prot_tokenizer.pad(
+                # 길이 맞춤이 끝난 값을 모델 계산용 배열로 변환
+                [{key: item["prot_" + key] for key in keys} for item in items], return_tensors="pt",
+            )
 
-    def val_dataloader(self):
-        if self.df_trainData is not None:
-            return DataLoader(self.valid_dataset, batch_size=self.batch_size, num_workers=self.num_workers)
-        return None
-        
-    def test_dataloader(self):
-        if self.df_testData is not None:
-            return DataLoader(self.test_dataset, batch_size=self.batch_size, num_workers=self.num_workers)
-        return None
+            # 분자 입력과 구별할 수 있도록 단백질 입력 이름 유지
+            batch.update({"prot_" + key: value for key, value in protein.items()})
 
-    def predict_dataloader(self):
-        if self.df_predictData is not None:
-            return DataLoader(self.pred_dataset, batch_size=self.batch_size, num_workers=self.num_workers)
-        return None
-    
-    
-class clearanceKfoldDatamodule(pl.LightningDataModule):
-    def __init__(self, chem_tokenizer, config,
-                 df_trainData, df_testData,
-                 df_trainLabel, df_testLabel,
-                 train_scaler, test_scaler,
-                 df_trainfeatures = None, df_testfeatures = None, kfold = 5):
-        super().__init__()
-        self.chem_tok = chem_tokenizer
-        
-        self.max_length = config.chem_max
-        self.batch_size = config.batch_size
-        self.num_workers = config.num_workers
+        ## -- 이미 길이가 일정한 정답과 추가 수치는 행 방향으로 연결 -- ##
+        for key in ("labels", "features"):
+            if key in items[0]:
+                batch[key] = torch.stack([item[key] for item in items])
 
-        self.df_trainData, self.df_testData = df_trainData, df_testData
-        self.df_trainLabel, self.df_testLabel = df_trainLabel, df_testLabel
-        self.train_scaler, self.test_scaler = train_scaler, test_scaler
-        
-        self.df_trainfeatures, self.df_testfeatures = df_trainfeatures, df_testfeatures
-        self.kfold = kfold
-
-    def setup(self, stage: Optional[str] = None) -> None:
-        ## -- train/test smile dataset setting -- ##
-        train_set, test_set = np.array(self.df_trainData["SMILES"]).tolist(), np.array(self.df_testData["SMILES"]).tolist()
-        
-        ## -- train/test SMILES dataset tokenization -- ##
-        train_encoding = self.chem_tok(train_set, padding='max_length', 
-                        max_length=self.max_length, truncation=True, return_tensors="pt")
-        test_encoding = self.chem_tok(test_set, padding='max_length', 
-                        max_length=self.max_length, truncation=True, return_tensors="pt")
-        
-        ## -- train/test Label setting -- ##
-        train_label = torch.from_numpy(np.array(self.df_trainLabel)) 
-        test_label = torch.from_numpy(np.array(self.df_testLabel))
-        
-        ## -- feature data setting -- ##
-        if self.df_trainfeatures is not None:
-            train_features = torch.from_numpy(np.array(self.df_trainfeatures)) 
-            self.trainset = clearanceDataset(train_encoding, train_label, train_features)
-        else:
-            self.trainset = clearanceDataset(train_encoding, train_label)
-            
-        if self.df_testfeatures is not None:
-            test_features = torch.from_numpy(np.array(self.df_testfeatures))
-            self.testset = clearanceDataset(test_encoding, test_label, test_features)
-        else:
-            self.testset = clearanceDataset(test_encoding, test_label)
-            
-        self.splits = list(KFold(n_splits=self.kfold, shuffle=True).split(self.trainset))
-
-            
-    def train_dataloader(self, fold_index):
-        train_idx, val_idx = self.splits[fold_index]
-        train_dataset = torch.utils.data.Subset(self.trainset, train_idx)
-        val_dataset = torch.utils.data.Subset(self.trainset, val_idx)
-        self.train_loader = DataLoader(train_dataset, batch_size=self.batch_size, num_workers=self.num_workers, shuffle=True)
-        self.val_loader = DataLoader(val_dataset, batch_size=self.batch_size, num_workers=self.num_workers)
-        
-        return self.train_loader
-
-    def val_dataloader(self):
-        return self.val_loader
-        
-    def test_dataloader(self):
-        self.test_loader = DataLoader(self.testset, batch_size=self.batch_size, num_workers=self.num_workers)
-        return self.test_loader
+        return batch

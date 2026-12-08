@@ -1,481 +1,241 @@
-import copy
+## -- 분자 구조와 추가 수치를 이용한 청소율 예측 모델 -- ##
+
+from torch import nn
 import torch
-import torch.nn as nn
+from transformers import BertConfig, BertModel, RobertaConfig, RobertaModel
 
-from transformers import AutoConfig, RobertaModel, BertModel, BertConfig
-import pytorch_lightning as pl
-
-from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
-
-from clearance_ft.modules.models import transformerDecoder, transformerEncoder
-from clearance_ft.utils.emetric import get_cindex, get_rm2
-
-from clearance_ft.modules.LayerModule import make_sequential
-from clearance_ft.utils.preprocess import inverse_data
+from clearance_ft.modules.models import (
+    make_sequential, regression_output,
+    transformerDecoder, transformerEncoder,
+)
 
 
-class clearanceMLPModel(pl.LightningModule):
-    def __init__(self, lr, dropout, model_name, feature_length,
-                 act_func, df_testColData=None, initialize_pretrained=True):
+## -- 분자 대표 정보와 추가 수치의 평균 정보로 값 예측 -- ##
+class clearanceMLPModel(nn.Module):
+    # 분자 모델·추가 수치 모델·최종 예측 층 구성
+    def __init__(self,
+        lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+        model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
+        act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
+        chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
+    ):
         super().__init__()
-        ## -- learning rate setting -- ##
-        self.lr = lr
-        self.df_testColData = df_testColData
 
-        ## -- SMILES Attention model -- ##
-        if initialize_pretrained:
-            self.model = RobertaModel.from_pretrained(model_name)
-        else:
-            self.model = RobertaModel(AutoConfig.from_pretrained(model_name))
-        
-        ## -- SMILES Feature Attention model -- ##
-        if feature_length != 0:
-            config = BertConfig.from_pretrained("bert-base-cased")
-            config.max_length = feature_length
+        ## -- 저장 구성이 있으면 원본 모델 설정 대신 사용 -- ##
+        config = (
+            RobertaConfig.from_dict(chem_config)
+            if chem_config
+            else RobertaConfig.from_pretrained(model_name)
+        )
+
+        ## -- 분자 모델의 원본 가중치 사용 여부 선택 -- ##
+        self.model = (
+            RobertaModel.from_pretrained(model_name, config=config)
+            if initialize_pretrained
+            else RobertaModel(config)
+        )
+
+        self.feature_length = feature_length
+
+        ## -- 가중치와 함께 저장할 모델 재생성 조건 -- ##
+        self.model_settings = dict(
+            ## -- 예측 방식과 계산 층의 조건 -- ##
+            model_type="mlp", lr=lr,
+            dropout=dropout, model_name=model_name,
+            feature_length=feature_length, act_func=act_func,
+
+            ## -- 복원 시 원본 가중치 대신 저장된 가중치 사용 -- ##
+            initialize_pretrained=False, chem_config=self.model.config.to_dict(),
+        )
+
+        ## -- 추가 수치가 있는 모델에만 별도 계산부 구성 -- ##
+        if feature_length:
+            config = (
+                BertConfig.from_dict(feature_config)
+                if feature_config
+                else BertConfig.from_pretrained("bert-base-cased")
+            )
+
             self.feature_model = BertModel(config)
+            self.model_settings["feature_config"] = config.to_dict()
             feature_hidden_size = config.hidden_size
         else:
-            feature_hidden_size = feature_length
+            # 분자 정보만 사용할 때는 추가 입력 크기 제외
+            feature_hidden_size = 0
 
-        ## -- clearance prediction model -- ##
-        smiles_dim  = self.model.config.hidden_size + feature_hidden_size
+        ## -- 두 입력의 크기를 합쳐 단계적으로 하나의 값으로 축소 -- ##
+        hidden_size = self.model.config.hidden_size + feature_hidden_size
 
-        self.output_decoder1 = make_sequential(smiles_dim, 512, act_func, dropout)
+        self.output_decoder1 = make_sequential(hidden_size, 512, act_func, dropout)
         self.output_decoder2 = make_sequential(512, 256, act_func, dropout)
         self.output_decoder3 = make_sequential(256, 32, act_func, dropout)
         self.out_layers = nn.Linear(32, 1)
-        
-        ## -- optimizer function -- ##
-        self.criterior = torch.nn.SmoothL1Loss()
-        self.save_hyperparameters()
 
-    def forward(self, smiles_input, features):
-        outputs = self.model(smiles_input['input_ids'], smiles_input['attention_mask'])
-        
-        if len(features) != 0:         
-            features[0] = features[0].unsqueeze(dim=2)
-            features_output = self.feature_model(inputs_embeds=features[0])
-            sequence_embedding = torch.mean(features_output.last_hidden_state, dim=1)
-            outs = torch.cat((outputs.last_hidden_state[:,0,:], sequence_embedding), dim=1)
-        else:
-            outs = outputs.last_hidden_state[:,0,:]
-
-        outs = self.output_decoder1(outs)
-        outs = self.output_decoder2(outs)
-        outs = self.output_decoder3(outs)
-        outs = self.out_layers(outs)
-        
-        outs = outs.squeeze(dim=1)    
-
-        return outs
-
-    def training_step(self, batch):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("train_loss", loss)
-        
-        return {"loss": loss}
-
-    def validation_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("val_loss", loss, on_step=False, on_epoch=True, logger=True)
-
-        return {"outputs": outputs, "labels": labels}
-
-    def validation_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def validation_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        y_label = labels.detach().cpu().numpy()
-
-        MSE_score = mean_squared_error(y_label, y_pred)
-        MAE_score = mean_absolute_error(y_label, y_pred)
-        R2_score = r2_score(y_label, y_pred)
-        
-        rm2_score = get_rm2(y_label, y_pred)
-        ci_score = get_cindex(y_label, y_pred)
-
-        self.valid_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("valid_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-    def test_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-
-        self.log("test_loss", loss, on_step=False, on_epoch=True, logger=True)
-        return {"outputs": outputs,  "labels": labels}
-
-    def test_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def test_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        # y_label = labels.detach().cpu().numpy()
-        
-        test_scaler = self.trainer.datamodule.test_scaler
-
-        df_predData = copy.deepcopy(self.df_testColData)
-        df_predData["Clint"] = y_pred
-
-        df_pred = inverse_data(df_predData, test_scaler)
-        df_label = inverse_data(self.df_testColData, test_scaler)
-
-        pred, labels = df_pred['Clint'], df_label['Clint']
-
-        MSE_score = mean_squared_error(labels, pred)
-        MAE_score = mean_absolute_error(labels, pred)
-        R2_score = r2_score(labels, pred)
-        
-        rm2_score = get_rm2(labels, pred)
-        ci_score = get_cindex(labels, pred)
-
-        self.test_result = {'preds': pred, 'labels': labels}
-        self.test_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("test_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-    def predict_step(self, batch, batch_idx):
-        smiles_input, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-        return outputs.detach().cpu().numpy().tolist()
-
-    
-    def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(filter(lambda p:p.requires_grad, self.parameters()), lr=self.lr)
-        return optimizer
-
-
-class clearanceEncoderModel(pl.LightningModule):
-    def __init__(self, lr, dropout, model_name, feature_length,
-                 df_trainColData, df_testColData, 
-                 TransformerHeads = None, TransformerLayers = None, TransformerActFunc = None):
-        super().__init__()
-        ## -- learning rate setting -- ##
-        self.lr = lr
-        self.df_trainColData = df_trainColData
-        self.df_testColData = df_testColData
-
-        ## -- SMILES Attention model -- ##
-        self.model = RobertaModel.from_pretrained(model_name)
-        
-        ## -- SMILES Feature Attention model -- ##
-        config = BertConfig.from_pretrained("bert-base-cased")
-        config.max_length = feature_length
-        config.hidden_size = self.model.config.hidden_size
-        self.feature_model = BertModel(config)
-        
-        ## -- clearance prediction model -- ##
-        self.transformerEncoder = transformerEncoder(self.model.config.hidden_size)
-        self.output_layer = nn.Sequential(nn.Linear(self.model.config.hidden_size, 256),
-                                          nn.Linear(256, 1))
-        self.criterior = torch.nn.SmoothL1Loss()
-        self.save_hyperparameters()
-
-    def forward(self, smiles_input, features):
-        outputs = self.model(smiles_input['input_ids'], smiles_input['attention_mask'])
-        
-        if len(features) != 0:         
-            features[0] = features[0].unsqueeze(dim=2)
-            features_output = self.feature_model(inputs_embeds=features[0])
-            outs = torch.cat((outputs.last_hidden_state[:,0,:].unsqueeze(dim=1), features_output.last_hidden_state), dim=1)
-        else:
-            outs = outputs.last_hidden_state[:,0,:]
-
-        # features = features.unsqueeze(dim=2)
-        # features_output = self.feature_model(inputs_embeds=features)
-
-        # outputs = self.model(smiles_input['input_ids'], smiles_input['attention_mask'])
-        # outputs = outputs.last_hidden_state[:,0,:]
-        
-        # encoder_src = torch.cat((outputs.unsqueeze(dim=1), features_output.last_hidden_state), dim=1)
-        smiles_sequence, _ = self.transformerEncoder(outs)
-
-        outs = self.output_layer(smiles_sequence)
-        outs = outs.squeeze(dim=1)    
-
-        return outs
-
-    def training_step(self, batch):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("train_loss", loss)
-        
-        return {"loss": loss}
-
-    def validation_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("val_loss", loss, on_step=False, on_epoch=True, logger=True)
-
-        return {"outputs": outputs, "labels": labels}
-
-    def validation_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def validation_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        y_label = labels.detach().cpu().numpy()
-
-        MSE_score = mean_squared_error(y_label, y_pred)
-        MAE_score = mean_absolute_error(y_label, y_pred)
-        R2_score = r2_score(y_label, y_pred)
-
-        rm2_score = get_rm2(y_label, y_pred)
-        ci_score = get_cindex(y_label, y_pred)
-
-        self.valid_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("valid_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-    def test_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("test_loss", loss, on_step=False, on_epoch=True, logger=True)
-        return {"outputs": outputs,  "labels": labels}
-
-    def test_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def test_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        # y_label = labels.detach().cpu().numpy()
-        
-        test_scaler = self.trainer.datamodule.test_scaler
-
-        df_predData = copy.deepcopy(self.df_testColData)
-        df_predData["Clint"] = y_pred
-
-        df_pred = inverse_data(df_predData, test_scaler)
-        df_label = inverse_data(self.df_testColData, test_scaler)
-
-        pred, labels = df_pred['Clint'], df_label['Clint']
-
-        MSE_score = mean_squared_error(labels, pred)
-        MAE_score = mean_absolute_error(labels, pred)
-        R2_score = r2_score(labels, pred)
-
-        rm2_score = get_rm2(labels, pred)
-        ci_score = get_cindex(labels, pred)
-
-        self.test_result = {'preds': pred, 'labels': labels}
-        self.test_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("test_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-    def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(filter(lambda p:p.requires_grad, self.parameters()), lr=self.lr)
-        return optimizer
-    
-
-
-class clearanceDecoderModel(pl.LightningModule):
-    def __init__(self, lr, dropout, model_name, feature_length,
-                 df_trainColData, df_testColData, 
-                 TransformerHeads = None, TransformerLayers = None, TransformerActFunc = None):
-        super().__init__()
-        ## -- learning rate setting -- ##
-        self.lr = lr
-        self.df_trainColData = df_trainColData
-        self.df_testColData = df_testColData
-
-        ## -- SMILES Attention model -- ##
-        self.model = RobertaModel.from_pretrained(model_name)
-        
-        ## -- SMILES Feature Attention model -- ##
-        if feature_length != 0:
-            config = BertConfig.from_pretrained("bert-base-cased")
-            config.max_length = feature_length
-            config.hidden_size = self.model.config.hidden_size
-            self.feature_model = BertModel(config)
-
-        self.transformerdecoder = transformerDecoder(self.model.config.hidden_size)
-        self.criterior = torch.nn.SmoothL1Loss()
-        self.save_hyperparameters()
-
-    def forward(self, smiles_input, features):
-        outputs = self.model(smiles_input['input_ids'], smiles_input['attention_mask'])
-        
-        features[0] = features[0].unsqueeze(dim=2)
-        features_output = self.feature_model(inputs_embeds=features[0])
-
-        _, outs = self.transformerdecoder(outputs.last_hidden_state,  features_output.last_hidden_state)
-        outs = outs.squeeze(dim=1)    
-
-        return outs
-
-    def training_step(self, batch):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        # fup_loss = self.criterior(outputs[1], fup_labels)
-
-        self.log("train_loss", loss)
-        
-        return {"loss": loss}
-
-    def validation_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-        self.log("val_loss", loss, on_step=False, on_epoch=True, logger=True)
-
-        return {"outputs": outputs, "labels": labels}
-
-    def validation_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def validation_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        y_label = labels.detach().cpu().numpy()
-        
-        # valid_scaler = self.trainer.datamodule.train_scaler
-
-        # df_predData = copy.deepcopy(self.df_trainColData[self.trainer.datamodule.train_pos:])
-        # df_predData["Clint"] = y_pred
-
-        # df_pred = inverse_data(df_predData, valid_scaler)
-        # df_label = inverse_data(self.df_trainColData[self.trainer.datamodule.train_pos:], valid_scaler)
-            
-        # pred, labels = df_pred['Clint'], df_label['Clint']
-
-        MSE_score = mean_squared_error(y_label, y_pred)
-        MAE_score = mean_absolute_error(y_label, y_pred)
-        R2_score = r2_score(y_label, y_pred)
-
-        rm2_score = get_rm2(y_label, y_pred)
-        ci_score = get_cindex(y_label, y_pred)
-
-        self.valid_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("valid_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("valid_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-    def test_step(self, batch, batch_idx):
-        smiles_input, labels, *features = batch
-        if len(features) != 0:
-            features[0] = features[0].type(self.feature_model.dtype)
-
-        outputs = self(smiles_input, features)
-
-        loss = self.criterior(outputs, labels)
-
-        self.log("test_loss", loss, on_step=False, on_epoch=True, logger=True)
-        return {"outputs": outputs,  "labels": labels}
-
-    def test_step_end(self, outputs):
-        return {"outputs": outputs["outputs"], "labels": outputs["labels"]}
-
-    def test_epoch_end(self, outputs):
-        preds = torch.as_tensor(torch.cat([output['outputs'] for output in outputs], dim=0))
-        labels = torch.as_tensor(torch.cat([output['labels'] for output in outputs], dim=0))
-
-        y_pred = preds.detach().cpu().numpy()
-        # y_label = labels.detach().cpu().numpy()
-        
-        test_scaler = self.trainer.datamodule.test_scaler
-
-        df_predData = copy.deepcopy(self.df_testColData)
-        df_predData["Clint"] = y_pred
-
-        df_pred = inverse_data(df_predData, test_scaler)
-        df_label = inverse_data(self.df_testColData, test_scaler)
-            
-        pred, labels = df_pred['Clint'], df_label['Clint']
-
-        MSE_score = mean_squared_error(labels, pred)
-        MAE_score = mean_absolute_error(labels, pred)
-        R2_score = r2_score(labels, pred)
-        rm2_score = get_rm2(labels, pred)
-        ci_score = get_cindex(labels, pred)
-
-        self.test_result = {'preds': pred, 'labels': labels}
-        self.test_log = {'rmse': MSE_score, 'MAE': MAE_score, 'r2': R2_score, 'rm2': rm2_score, 'ci':ci_score}
-
-        self.log("test_MSE", MSE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_MAE", MAE_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_R2", R2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_rm2", rm2_score, on_step=False, on_epoch=True, logger=True)
-        self.log("test_CI", ci_score, on_step=False, on_epoch=True, logger=True)
-
-
-    def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(filter(lambda p:p.requires_grad, self.parameters()), lr=self.lr)
-        return optimizer
+    # 분자 구조와 추가 수치를 같은 모델 계산에 사용할 정보로 변환
+    def encode_inputs(self, input_ids, attention_mask, features):
+        ## -- 빈 입력 위치를 제외하여 분자 구조 정보 계산 -- ##
+        hidden = self.model(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+
+        feature_hidden = None
+
+        ## -- 추가 수치가 필요한 모델의 입력 형태 확인 -- ##
+        if self.feature_length:
+            if features is None or features.ndim != 2 or features.shape[-1] == 0:
+                raise ValueError("A non-empty feature matrix is required")
+
+            # 여러 장치에 복제된 모델에서도 읽을 수 있는 가중치로 자료형 확인
+            dtype = self.feature_model.embeddings.position_embeddings.weight.dtype
+
+            ## -- 기존 가중치와 같은 계산을 위해 각 수치를 입력 너비로 확장 -- ##
+            embedded = features.to(dtype).unsqueeze(-1).expand(
+                -1, -1,
+                self.feature_model.config.hidden_size,
+            )
+
+            feature_hidden = self.feature_model(inputs_embeds=embedded).last_hidden_state
+
+        # 분자 정보만 사용하는 모델에 추가 수치가 들어오면 중단
+        elif features is not None and features.shape[-1]:
+            raise ValueError("This model was configured without features")
+
+        return hidden, feature_hidden
+
+    # 두 입력의 대표 정보를 결합하여 청소율과 학습 오차 계산
+    def forward(self, input_ids, attention_mask=None, features=None, labels=None):
+        ## -- 분자 정보와 추가 수치 정보 계산 -- ##
+        hidden, feature_hidden = self.encode_inputs(input_ids, attention_mask, features)
+        outputs = hidden[:, 0]
+
+        # 추가 수치의 평균 정보를 분자의 대표 정보와 연결
+        if feature_hidden is not None:
+            outputs = torch.cat((outputs, feature_hidden.mean(1)), dim=-1)
+
+        ## -- 세 계산 층을 거쳐 최종 청소율 계산 -- ##
+        outputs = self.output_decoder3(self.output_decoder2(self.output_decoder1(outputs)))
+
+        # 정답이 있는 경우에만 학습 오차를 함께 반환
+        return regression_output(self.out_layers(outputs).squeeze(-1), labels)
+
+
+## -- 분자 정보와 추가 수치 간 관계를 종합하는 예측 모델 -- ##
+class clearanceEncoderModel(clearanceMLPModel):
+    # 공통 입력 모델을 유지하고 관계 종합 방식으로 예측부 교체
+    def __init__(self,
+        lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+        model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
+        act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
+        chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
+        num_heads=2, num_layers=18,  # 관계 계산을 나눌 수와 반복 층수
+    ):
+        ## -- 분자·추가 수치 입력을 처리하는 공통 계산부 준비 -- ##
+        super().__init__(
+            lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+            model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
+            act_func, initialize_pretrained=initialize_pretrained,
+            chem_config=chem_config, feature_config=feature_config,
+        )
+
+        ## -- 두 정보를 한 입력으로 연결할 수 있는 크기인지 확인 -- ##
+        if (
+            feature_length  # 추가 수치를 사용하는 경우에만 크기 일치 검사
+            and self.feature_model.config.hidden_size != self.model.config.hidden_size
+        ):
+            raise ValueError("Chemical and feature hidden sizes must match for the encoder")
+
+        # 공통 모델에서 만든 기본 예측 층은 사용하지 않으므로 제거
+        del self.output_decoder1, self.output_decoder2, self.output_decoder3, self.out_layers
+
+        ## -- 입력 사이의 관계를 종합할 계산 층 구성 -- ##
+        self.transformerEncoder = transformerEncoder(
+            self.model.config.hidden_size, num_heads,
+            num_layers, act_func,
+            dropout,
+        )
+
+        ## -- 종합한 대표 정보를 하나의 청소율로 변환 -- ##
+        self.output_layer = nn.Sequential(
+            nn.Linear(self.model.config.hidden_size, 256), nn.Linear(256, 1),
+        )
+
+        # 저장 후 동일한 관계 계산부를 재생성할 조건 기록
+        self.model_settings.update(model_type="encoder", num_heads=num_heads, num_layers=num_layers)
+
+    # 분자·추가 수치의 관계를 종합한 대표값으로 청소율 계산
+    def forward(self, input_ids, attention_mask=None, features=None, labels=None):
+        ## -- 분자의 대표 정보 뒤에 추가 수치 정보 연결 -- ##
+        hidden, feature_hidden = self.encode_inputs(input_ids, attention_mask, features)
+        src = hidden[:, :1]
+
+        if feature_hidden is not None:
+            src = torch.cat((src, feature_hidden), dim=1)
+
+        ## -- 연결한 입력의 관계를 계산하고 대표 정보 선택 -- ##
+        sequence, _ = self.transformerEncoder(src)
+
+        return regression_output(self.output_layer(sequence).squeeze(-1), labels)
+
+
+## -- 분자 구조가 추가 수치와 맺는 관계로 값 예측 -- ##
+class clearanceDecoderModel(clearanceMLPModel):
+    # 추가 수치를 참조하는 관계 계산 방식으로 예측부 교체
+    def __init__(self,
+        lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+        model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
+        act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
+        chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
+        num_heads=2, num_layers=18,  # 관계 계산을 나눌 수와 반복 층수
+    ):
+        ## -- 이 예측 방식에 필요한 추가 수치 사용 여부 확인 -- ##
+        if not feature_length:
+            raise ValueError("Decoder requires numeric features")
+
+        ## -- 분자·추가 수치 입력을 처리하는 공통 계산부 준비 -- ##
+        super().__init__(
+            lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+            model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
+            act_func, initialize_pretrained=initialize_pretrained,
+            chem_config=chem_config, feature_config=feature_config,
+        )
+
+        ## -- 분자와 추가 수치의 정보 크기 일치 확인 -- ##
+        if self.feature_model.config.hidden_size != self.model.config.hidden_size:
+            raise ValueError("Chemical and feature hidden sizes must match for the decoder")
+
+        # 기본 예측 층을 제거하여 중복된 예측부 사용 방지
+        del self.output_decoder1, self.output_decoder2, self.output_decoder3, self.out_layers
+
+        ## -- 분자와 추가 수치 사이의 관계를 계산할 예측부 구성 -- ##
+        self.transformerdecoder = transformerDecoder(
+            self.model.config.hidden_size, num_heads,
+            num_layers, act_func,
+            dropout,
+        )
+
+        # 저장 후 동일한 관계 계산부를 재생성할 조건 기록
+        self.model_settings.update(model_type="decoder", num_heads=num_heads, num_layers=num_layers)
+
+    # 분자 정보에서 추가 수치를 참조하여 청소율 계산
+    def forward(self, input_ids, attention_mask=None, features=None, labels=None):
+        ## -- 두 종류의 입력 정보를 각각 계산 -- ##
+        hidden, feature_hidden = self.encode_inputs(input_ids, attention_mask, features)
+
+        ## -- 빈 분자 위치를 제외하며 두 입력 사이의 관계 계산 -- ##
+        _, outputs = self.transformerdecoder(hidden, feature_hidden, attention_mask)
+
+        return regression_output(outputs.squeeze(-1), labels)
+
+
+# 설정에 지정한 청소율 예측 방식으로 모델 생성
+def build_clearance_model(settings):
+    ## -- 원본 설정을 바꾸지 않고 예측 방식 이름 분리 -- ##
+    settings = dict(settings)
+    model_type = settings.pop("model_type", "mlp").lower()
+
+    ## -- 예측 방식과 실제 구현 연결 -- ##
+    classes = {
+        "mlp": clearanceMLPModel,
+        "encoder": clearanceEncoderModel,
+        "decoder": clearanceDecoderModel,
+    }
+
+    return classes[model_type](**settings)

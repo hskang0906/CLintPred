@@ -32,7 +32,6 @@ report/
 reports/
 log/
 logs/
-lightning_logs/
 results/
 *.log
 *.log.*

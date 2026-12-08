@@ -231,7 +231,7 @@ def load_chemdata(df_loadData:pd.DataFrame, train_affinity:pd.DataFrame, feature
 
 def rdkit_rangeLabel(df_data:pd.DataFrame):
     df_feature = pd.DataFrame(data = df_data["SMILES"], columns=["SMILES"])
-    df_feature[rangeLabel_col] = np.NaN
+    df_feature[rangeLabel_col] = np.nan
 
     MW_range = range(200, 601, 100)
     PSA_range = [50, 75, 100, 150]

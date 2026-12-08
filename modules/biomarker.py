@@ -1,175 +1,133 @@
-from typing import Any
+## -- 약물과 단백질의 정보를 결합하여 결합값 예측 -- ##
 
-import os
-import pandas as pd
-import numpy as np
-
+from torch import nn
 import torch
-import torch.nn as nn
-import pytorch_lightning as pl
-from transformers import AutoConfig, RobertaModel, BertModel
+from transformers import BertConfig, BertModel, RobertaConfig, RobertaModel
 
-from clearance_ft.modules.dataloader import BiomakerDataModule
-from clearance_ft.modules.LayerModule import deleteEncodingLayers
+from clearance_ft.modules.models import regression_output
 
 
-class BiomarkerModel(pl.LightningModule):
-    def __init__(self, lr, dropout, layer_features, drug_model_name, prot_model_name, d_pretrained=True, p_pretrained=True):
+## -- 약물·단백질 결합값을 계산하는 공통 모델 -- ##
+class BiomarkerModel(nn.Module):
+    # 두 입력 모델과 결합값 계산 층 구성
+    def __init__(self,
+        lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
+        layer_features,  # 결합값 계산 층의 크기
+        drug_model_name, prot_model_name,  # 분자·단백질 원본 모델
+        d_pretrained=True, p_pretrained=True,  # 기존 학습 가중치 사용 여부
+        drug_config=None, prot_config=None,  # 저장된 내부 모델 구성
+        protein_layers=18, model_type="biomarker",  # 유지할 층수와 계산 방식
+    ):
         super().__init__()
-        self.lr = lr
 
-        #-- Pretrained Model Setting
-        self.drug_config = AutoConfig.from_pretrained(drug_model_name)
-        self.d_model = RobertaModel(self.drug_config) if not d_pretrained else RobertaModel.from_pretrained(drug_model_name, num_labels=2)
+        ## -- 저장된 구성이 있으면 원래 모델 설정 대신 사용 -- ##
+        d_config = (
+            RobertaConfig.from_dict(drug_config)
+            if drug_config
+            else RobertaConfig.from_pretrained(drug_model_name)
+        )
+        p_config = (
+            BertConfig.from_dict(prot_config)
+            if prot_config
+            else BertConfig.from_pretrained(prot_model_name)
+        )
 
-        self.prot_config = AutoConfig.from_pretrained(prot_model_name)
-        self.p_model = BertModel(self.prot_config) if not p_pretrained else BertModel.from_pretrained(prot_model_name)
-        self.p_model = deleteEncodingLayers(self.p_model, 18)
+        ## -- 약물·단백질 모델의 초기 가중치 선택 -- ##
+        self.d_model = (
+            RobertaModel.from_pretrained(drug_model_name, config=d_config)
+            if d_pretrained
+            else RobertaModel(d_config)
+        )
+        self.p_model = (
+            BertModel.from_pretrained(prot_model_name, config=p_config)
+            if p_pretrained
+            else BertModel(p_config)
+        )
 
-        #-- Decoder Layer Setting
+        ## -- 단백질 모델에서 실제로 사용할 계산 층만 유지 -- ##
+        depth = min(protein_layers, len(self.p_model.encoder.layer))
+        self.p_model.encoder.layer = nn.ModuleList(list(self.p_model.encoder.layer[:depth]))
+        self.p_model.config.num_hidden_layers = depth
+
+        ## -- 두 모델의 출력 크기에 맞춘 결합값 계산 층 준비 -- ##
+        width = d_config.hidden_size + p_config.hidden_size
         layers = []
-        firstfeature = self.d_model.config.hidden_size + self.p_model.config.hidden_size
-        for feature_idx in range(0, len(layer_features) - 1):
-            layers.append(nn.Linear(firstfeature, layer_features[feature_idx]))
-            firstfeature = layer_features[feature_idx]
 
-            layers.append(nn.Tanh()) if feature_idx is len(layer_features)-2 else layers.append(nn.ReLU())
+        # 지정한 크기 순서대로 계산 층 추가
+        for index, size in enumerate(layer_features[:-1]):
+            layers.append(nn.Linear(width, size))
+
+            # 기본 모델의 마지막 중간 층에서만 출력 범위 제한
+            layers.append(
+                nn.Tanh()
+                if model_type == "biomarker" and index == len(layer_features) - 2
+                else nn.ReLU()
+            )
+
+            # 일부 계산값을 제외하여 특정 입력에 대한 과도한 학습 완화
             layers.append(nn.Dropout(dropout))
-    
-        layers.append(nn.Linear(firstfeature, layer_features[-1]))
+            width = size
+
+        # 중간 계산 결과를 최종 결합값으로 변환
+        layers.append(nn.Linear(width, layer_features[-1]))
         self.decoder = nn.Sequential(*layers)
 
-        # self.save_hyperparameters()
+        ## -- 가중치를 불러올 때 필요한 실제 모델 구성 기록 -- ##
+        self.model_settings = dict(
+            ## -- 결합값 계산 층의 크기와 학습 조건 -- ##
+            lr=lr, dropout=dropout,
+            layer_features=list(layer_features),
 
-    def load_state_dict(self, state_dict, strict: bool = True):
-        # Remove unexpected keys from the state_dict
-        keys_to_remove = ['d_model.embeddings.position_ids', 'p_model.embeddings.position_ids']
-        for key in keys_to_remove:
-            if key in state_dict:
-                del state_dict[key]
-        super().load_state_dict(state_dict, strict)
+            ## -- 약물·단백질 모델의 원본 식별자 -- ##
+            drug_model_name=drug_model_name, prot_model_name=prot_model_name,
 
-    def forward(self, drug_inputs, prot_inputs):
-        d_outputs = self.d_model(drug_inputs['input_ids'], drug_inputs['attention_mask'])
-        p_outputs = self.p_model(prot_inputs['input_ids'], prot_inputs['attention_mask'])
+            ## -- 저장 가중치를 덮어쓰지 않도록 원본 가중치 읽기 해제 -- ##
+            d_pretrained=False, p_pretrained=False,
 
-        outs = torch.cat((d_outputs.last_hidden_state[:, 0], p_outputs.last_hidden_state[:, 0]), dim=1)
-        outs = self.decoder(outs)
-        outs = outs.squeeze(dim=1)  
+            ## -- 실제 사용한 내부 구성과 단백질 계산 층수 -- ##
+            drug_config=d_config.to_dict(), prot_config=self.p_model.config.to_dict(),
+            protein_layers=depth, model_type=model_type,
+        )
 
-        return outs
+    # 이전 버전에서만 사용한 항목을 제외하고 가중치 복원
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        ## -- 현재 모델에서 저장하지 않는 위치 번호 항목 제외 -- ##
+        obsolete = {"d_model.embeddings.position_ids", "p_model.embeddings.position_ids"}
+        state_dict = {
+            key: value
+            for key, value in state_dict.items()
+            if key not in obsolete
+        }
 
-    def attention_output(self, drug_inputs, prot_inputs):
-        d_outputs = self.d_model(drug_inputs['input_ids'], drug_inputs['attention_mask'])
-        p_outputs = self.p_model(prot_inputs['input_ids'], prot_inputs['attention_mask'])
+        # 나머지 가중치는 요청한 일치 검사 조건으로 복원
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
-        outs = torch.cat((d_outputs.last_hidden_state[:, 0], p_outputs.last_hidden_state[:, 0]), dim=1)
-        outs = self.decoder(outs)        
+    # 약물·단백질의 대표 정보를 합쳐 결합값과 학습 오차 계산
+    def forward(self,
+        input_ids, attention_mask=None,  # 분자 입력 번호와 빈 위치 구분
+        prot_input_ids=None, prot_attention_mask=None,  # 단백질 입력 번호와 빈 위치 구분
+        labels=None,  # 정답이 있을 때만 학습 오차 계산
+    ):
+        ## -- 각 입력의 첫 위치에서 대표 정보 추출 -- ##
+        drug = self.d_model(
+            input_ids=input_ids, attention_mask=attention_mask,
+        ).last_hidden_state[:, 0]
 
-        return d_outputs['attentions'], p_outputs['attentions'], outs
-    
-    def predict_step(self, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> Any:
-        return {"ids": batch[0],  "outputs": self(batch[1], batch[2])}
-        
+        protein = self.p_model(
+            input_ids=prot_input_ids, attention_mask=prot_attention_mask,
+        ).last_hidden_state[:, 0]
 
+        ## -- 두 대표 정보를 연결하여 결합값 계산 -- ##
+        logits = self.decoder(torch.cat((drug, protein), dim=-1)).squeeze(-1)
 
-class BindingAffinityModel(pl.LightningModule):
-    def __init__(self, lr, dropout, layer_features, drug_model_name, prot_model_name, d_pretrained=True, p_pretrained=True):
-        super().__init__()
-        self.lr = lr
-
-        #-- Pretrained Model Setting
-        self.drug_config = AutoConfig.from_pretrained(drug_model_name)
-        self.d_model = RobertaModel(self.drug_config) if not d_pretrained else RobertaModel.from_pretrained(drug_model_name, num_labels=2)
-
-        self.prot_config = AutoConfig.from_pretrained(prot_model_name)
-        self.p_model = BertModel(self.prot_config) if not p_pretrained else BertModel.from_pretrained(prot_model_name)
-        self.p_model = deleteEncodingLayers(self.p_model, 18)
-
-        #-- Decoder Layer Setting
-        layers = []
-        firstfeature = self.d_model.config.hidden_size + self.p_model.config.hidden_size
-
-        for feature_idx in range(0, len(layer_features) - 1):
-            layers.append(nn.Linear(firstfeature, layer_features[feature_idx]))
-            firstfeature = layer_features[feature_idx]
-            layers.append(nn.ReLU())  
-            layers.append(nn.Dropout(dropout))
-    
-        layers.append(nn.Linear(firstfeature, layer_features[-1]))
-        self.decoder = nn.Sequential(*layers)
-
-        self.save_hyperparameters()
-
-    def forward(self, drug_inputs, prot_inputs):
-        d_outputs = self.d_model(drug_inputs['input_ids'], drug_inputs['attention_mask'])
-        p_outputs = self.p_model(prot_inputs['input_ids'], prot_inputs['attention_mask'])
-
-        outs = torch.cat((d_outputs.last_hidden_state[:, 0], p_outputs.last_hidden_state[:, 0]), dim=1)
-        outs = self.decoder(outs)  
-        outs = outs.squeeze(dim=1)    
-
-        return outs
-
-    def attention_output(self, drug_inputs, prot_inputs):
-        d_outputs = self.d_model(drug_inputs['input_ids'], drug_inputs['attention_mask'])
-        p_outputs = self.p_model(prot_inputs['input_ids'], prot_inputs['attention_mask'])
-
-        outs = torch.cat((d_outputs.last_hidden_state[:, 0], p_outputs.last_hidden_state[:, 0]), dim=1)
-        outs = self.decoder(outs)        
-
-        return d_outputs['attentions'], p_outputs['attentions'], outs
-    
-    def predict_step(self, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> Any:
-        return {"ids": batch[0],  "outputs": self(batch[1], batch[2])}
-    
+        # 정답이 있는 경우에만 학습 오차를 함께 반환
+        return regression_output(logits, labels)
 
 
-def predict_Biomarker(model_name, chem_tokenizer, prot_tokenizer, df_chem, df_prot, pred_file):
-    checkpoint_name = str(model_name).lower()
+## -- 중간 계산값의 범위를 제한하지 않는 결합 예측 모델 -- ##
+class BindingAffinityModel(BiomarkerModel):
+    # 결합 예측용 계산 방식으로 공통 모델 초기화
+    def __init__(self, *args, **kwargs):
+        kwargs["model_type"] = "binding_affinity"
 
-    ## 1. Model 불러오기
-    ckpt_file = os.path.join("./checkpoint", f"{checkpoint_name}.ckpt")
-    if checkpoint_name == "regression_bindingDB":
-        model = BindingAffinityModel.load_from_checkpoint(ckpt_file)
-    else:
-        model = BiomarkerModel.load_from_checkpoint(ckpt_file)
-    
-    train_obj = chem_tokenizer(np.array(df_chem["SMILES"]).tolist(), padding='max_length', 
-                            max_length=config.chem_max, truncation=True, return_tensors="pt")
-    prot_obj = prot_tokenizer(np.array(df_chem["aas"]).tolist(), padding='max_length', 
-                            max_length=config.prot_max, truncation=True, return_tensors="pt")
-    
-    affinity_dm = BiomakerDataModule(train_obj, prot_obj, config)
-
-    ## 2. biomarker Trainer 설정
-    trainer = pl.Trainer(accelerator='gpu',
-                        strategy='dp', 
-                        devices=config.gpus)
-
-    pred_train = trainer.predict(model, datamodule=affinity_dm)
-
-    ## 3. 예측 결과 Output-Amino Acid Binding 결합 결과 저장
-    affinity_columns = pd.DataFrame(list(df_prot["name"])).reset_index(drop=True)
-
-    ids = np.array(torch.cat([output['ids'] for output in pred_train], dim=0)).tolist()
-    outputs = np.array(torch.cat([output['outputs'] for output in pred_train], dim=0)).tolist()
-    pred_list = {"ids": ids, "outputs":outputs}
-
-    start_idx = 0
-    for idx in range(1, len(pred_list['ids'])):
-        if pred_list["ids"][idx-1] != pred_list["ids"][idx]:
-            affinity_dataset = [affinities for affinities in pred_list["outputs"][start_idx : idx]] 
-            affinity_columns.loc[len(affinity_columns)] = affinity_dataset
-
-            start_idx = idx
-    
-    affinity_dataset = [affinities for affinities in pred_list["outputs"][start_idx :]] 
-    affinity_columns.loc[len(affinity_columns)] = affinity_dataset
-
-    ## 4. 예측 결과 저장
-    affinities = pd.concat([df_chem["SMILES"], affinity_columns], axis=1)
-    affinities.to_csv(pred_file, index=False)
-
-    return affinities
-
+        super().__init__(*args, **kwargs)
