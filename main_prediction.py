@@ -25,12 +25,14 @@ def main():
         "--config", default=str(Path(__file__).parent / "config/0_predict.json"),
     )
     parser.add_argument("--output_dir", default="./results")
+    parser.add_argument("--logp", type=float)
+    parser.add_argument("--fup", type=float)
 
     args = parser.parse_args()
 
     ## -- 설정에 맞는 가중치를 읽고 단일 분자 예측 -- ##
     models = load_clearance_models(json.loads(Path(args.config).read_text()))
-    result = run_clearance(args.smiles, models, args.output_dir)
+    result = run_clearance(args.smiles, models, args.output_dir, logp=args.logp, fup=args.fup)
 
     ## -- 결과 폴더 준비 후 최종 예측값 저장 -- ##
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)

@@ -141,8 +141,8 @@ def build_training_args(config, training=True):
             eval_strategy="epoch", save_strategy="epoch",
             load_best_model_at_end=True,  # 마지막 저장본 대신 검증 결과가 가장 좋은 모델 복원
 
-            ## -- 검증 손실이 작은 모델 선택 -- ##
-            metric_for_best_model="loss", greater_is_better=False,
+            ## -- Lightning과 같은 검증 평균제곱오차 기준 -- ##
+            metric_for_best_model="mse", greater_is_better=False, max_grad_norm=0.0,
             save_total_limit=2,  # 학습 중 저장본의 보관 수 제한
         )
 
@@ -154,9 +154,15 @@ def run_training(model, train_dataset, eval_dataset, collator, config, resume_fr
     ## -- 무작위 처리의 시작 조건 고정 -- ##
     set_seed(config.get("num_seed", 510))
 
+    # Lightning과 같은 AdamW 기본값을 모든 학습 대상에 적용
+    args = build_training_args(config)
+    optimizer = torch.optim.AdamW(
+        (p for p in model.parameters() if p.requires_grad), lr=args.learning_rate,
+    )
+
     ## -- 모델·입력 묶음·평가 기준 연결 -- ##
     trainer = ClearanceTrainer(
-        model=model, args=build_training_args(config),
+        model=model, args=args, optimizers=(optimizer, None),
 
         ## -- 학습과 검증에 서로 다른 입력 사용 -- ##
         train_dataset=train_dataset, eval_dataset=eval_dataset,
@@ -176,9 +182,9 @@ def run_training(model, train_dataset, eval_dataset, collator, config, resume_fr
 def train_clearance(config_path, resume_from_checkpoint=None):
     # 학습 실행 시 공통 예측 기능을 연결하여 서로의 초기화를 기다리는 상황 방지
     from clearance_ft.modules.prediction import (
-        load_biomarker, make_features,
+        affinity_path, load_biomarker, make_features, resolve_affinities,
         predict_BindingAffinity, resolve_path,
-        transform_features,
+        restore_log_clearance, transform_features,
     )
 
     ## -- 실행 설정과 무작위 처리의 시작 조건 준비 -- ##
@@ -235,51 +241,18 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     ## -- 분자 구조를 모델 입력으로 바꾸는 도구 준비 -- ##
     chem_tokenizer = build_tokenizer(config["chem_model"])
 
-    ## -- 별도 결합값 표가 있으면 재사용 -- ##
-    if config.get("affinity_file"):
-        affinity_path = resolve_path(config["affinity_file"])
-        affinity = pd.read_csv(affinity_path)
+    proteins = load_protdata(
+        resolve_path(config["prot_file"]), config.get("extend_protType", True),
+    )
 
-        # 이름이 같은 단백질 열도 직접 계산한 결합값과 같은 열 이름으로 복원
-        affinity.columns = pd.read_csv(affinity_path, header=None, nrows=1, dtype=str).iloc[0]
-
-        # 같은 분자에 여러 결합값 행이 있으면 연결 기준이 모호하므로 중단
-        if affinity["SMILES"].duplicated().any():
-            raise ValueError("affinity_file must contain one row per unique SMILES")
-
-        ## -- 분자 이름을 기준으로 원본 데이터의 행 순서에 맞춰 연결 -- ##
-        affinity = frame[["SMILES"]].merge(
-            # 분자 구조가 같은 행끼리 결합값 연결
-            affinity, on="SMILES",
-            # 원본 분자가 누락되지 않도록 왼쪽 표 유지 / 분자 하나에 결합값 여러 행이 연결되는 상황 차단
-            how="left", validate="many_to_one",
-            sort=False,  # 분자 이름순으로 다시 정렬하지 않기
+    def calculate(missing):
+        return predict_BindingAffinity(
+            load_biomarker(config), chem_tokenizer, build_tokenizer(config["prot_model"]),
+            missing, proteins, None, config,
         )
 
-        # 학습 분자에 필요한 결합값이 모두 있는 경우에만 진행
-        if affinity.isna().any().any():
-            raise ValueError("affinity_file is missing values for training compounds")
-
-    ## -- 결합값 표가 없으면 저장 모델로 직접 계산 -- ##
-    else:
-        prot_tokenizer = build_tokenizer(config["prot_model"])
-        proteins = load_protdata(
-            resolve_path(config["prot_file"]), config.get("extend_protType", True),
-        )
-        biomarker = load_biomarker(config)
-
-        ## -- 분자별 단백질 결합값 계산과 중간 결과 저장 -- ##
-        affinity = predict_BindingAffinity(
-            biomarker, chem_tokenizer,
-            prot_tokenizer, frame,
-            proteins, output_dir / "affinity.csv",
-            config,
-        )
-
-        # 청소율 학습 단계에서 더 사용하지 않는 모델 참조 해제
-        del biomarker
-
-    ## -- 결합값과 물성을 합쳐 입력 열 순서 기록 -- ##
+    affinity = resolve_affinities(frame, proteins, affinity_path(config, proteins), calculate)
+    affinity.to_csv(output_dir / "affinity.csv", index=False)
     features = make_features(frame, affinity)
     preprocessing = dict(
         # 이후 예측에서 검사할 입력 열 순서 / 추가 수치의 범위를 맞출지 여부
@@ -290,15 +263,16 @@ def train_clearance(config_path, resume_from_checkpoint=None):
         label_transform="log1p", feature_type=config.get("feature_type", "default"),
     )
 
-    ## -- 입력값의 범위를 맞추는 기준은 학습 데이터에서만 계산 -- ##
+    # Lightning에서는 결합값을 붙이기 전에 청소율과 물성만 변환
+    labels = frame["Clint"].to_numpy()
     if preprocessing["scale"]:
-        scaler = MinMaxScaler().fit(features.iloc[indices["train"]])
-
-        # 검증·평가·추후 예측에서 재사용할 변환 비율과 이동량 보관
+        scaler = MinMaxScaler().fit(frame.iloc[indices["train"], 1:])
         preprocessing.update(
-            # 입력 열별 곱셈 비율 저장 / 입력 열별 이동량 저장
-            scale_values=scaler.scale_.tolist(), offset=scaler.min_.tolist(),
+            scale_values=[1.0] * len(proteins) + scaler.scale_[1:].tolist(),
+            offset=[0.0] * len(proteins) + scaler.min_[1:].tolist(),
+            label_scale=float(scaler.scale_[0]), label_offset=float(scaler.min_[0]),
         )
+        labels = labels * scaler.scale_[0] + scaler.min_[0]
 
     ## -- 모든 묶음에 같은 학습 기준 적용 -- ##
     values = transform_features(features, preprocessing)
@@ -319,7 +293,7 @@ def train_clearance(config_path, resume_from_checkpoint=None):
             # 분리한 행의 순서로 분자 입력 구성
             chem_tokenizer, frame.iloc[index]["SMILES"],
             # 같은 행의 변환된 정답값 연결
-            config["chem_max"], labels=frame.iloc[index]["Clint"].to_numpy(),
+            config["chem_max"], labels=labels[index],
             features=values[index],  # 같은 행의 변환된 추가 수치 연결
         )
         for name, index in indices.items()
@@ -363,8 +337,8 @@ def train_clearance(config_path, resume_from_checkpoint=None):
 
     ## -- 로그 변환을 되돌려 원래 크기의 정답·예측값 구성 -- ##
     result = frame.iloc[indices["test"]][["SMILES"]].reset_index(drop=True)
-    result["Clint"] = np.expm1(prediction.label_ids.reshape(-1))
-    result["predict"] = np.expm1(prediction.predictions.reshape(-1))
+    result["Clint"] = np.expm1(frame.iloc[indices["test"]]["Clint"].to_numpy())
+    result["predict"] = np.expm1(restore_log_clearance(prediction.predictions.reshape(-1), preprocessing))
 
     # 계산할 수 없는 값이나 무한대가 있으면 최종 저장 중단
     if not np.isfinite(result[["Clint", "predict"]].to_numpy()).all():
@@ -380,8 +354,8 @@ def train_clearance(config_path, resume_from_checkpoint=None):
         (output_dir / "config_snapshot.json").write_text(json.dumps(config, indent=2))
         (output_dir / "metrics.json").write_text(json.dumps(
             {
-                "validation_log1p": validation,  # 로그 크기의 검증 결과임을 이름에 표시
-                "test_log1p": prediction.metrics,  # 원래 크기로 복원한 표와 평가 기준 구분
+                "validation_model_scale": validation,
+                "test_model_scale": prediction.metrics,
             },
             indent=2,
         ))

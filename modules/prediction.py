@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ from clearance_ft.modules.dataloader import (
     ClearanceCollator,
     ClearanceDataset,
 )
-from clearance_ft.utils.preprocess import load_protdata, norm_dataset
+from clearance_ft.utils.preprocess import load_protdata
 from clearance_ft.utils.utils import DictX
 
 # 설정에 기록된 상대 경로의 기준 위치
@@ -56,7 +57,8 @@ def load_biomarker(config):
         torch.load(weights, map_location="cpu", weights_only=True), strict=True,
     )
 
-    return model.eval()
+    # 청소율 학습과 분리된 추론 전용 DTI 가중치
+    return model.requires_grad_(False).eval()
 
 
 # 두 예측 모델·입력 변환 도구·전처리 기준을 한 번에 준비
@@ -116,6 +118,16 @@ def load_clearance_models(config=None):
     if config.get("scale") and preprocessing is None:
         raise ValueError("Scaled inference requires the training preprocessing_file")
 
+    feature_type = config.get("feature_type", "default").lower()
+    if feature_type in {"default", "features"}:
+        columns = list(proteins["name"])
+        if feature_type == "features":
+            columns.extend(["logP", "Fup"])
+        if settings["feature_length"] != len(columns) or (
+            preprocessing and preprocessing["feature_columns"] != columns
+        ):
+            raise ValueError("Protein panel and descriptors must match the trained model")
+
     ## -- 반복 호출에서 함께 재사용할 예측 구성 반환 -- ##
     return dict(
         ## -- 입력 변환 도구와 단백질 기준 -- ##
@@ -130,10 +142,65 @@ def load_clearance_models(config=None):
         ## -- 실행 설정과 학습에서 저장한 변환 기준 -- ##
         # 상위 프로그램의 반복 호출에 같은 실행 조건 제공 / 새로 계산하지 않고 학습 때의 변환 기준 재사용
         config=config, preprocessing=preprocessing,
+        affinity_path=affinity_path(config, proteins),
     )
 
 
+# DTI 가중치와 효소 서열·순서가 달라지면 별도 표 사용
+def affinity_path(config, proteins):
+    if config.get("affinity_file"):
+        return resolve_path(config["affinity_file"])
+
+    weights = resolve_path(config.get("biomarker_checkpoint", "checkpoint/biomarker.pt"))
+    settings = resolve_path(config.get("biomarker_hparams", "checkpoint/biomarker_hparams.json"))
+    with weights.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256")
+    digest.update(settings.read_bytes())
+    digest.update(proteins[["name", "aas"]].to_csv(index=False).encode())
+    digest.update(json.dumps([config["chem_max"], config["prot_max"]]).encode())
+    folder = resolve_path(config.get("affinity_folder", "dataset/affinity_fin"))
+    return folder / f"affinity_{digest.hexdigest()[:20]}.csv"
+
+
+# 동일한 SMILES의 완전한 행만 재사용하고 누락된 분자는 한 번씩 계산
+def resolve_affinities(frame, proteins, path, calculate):
+    columns = ["SMILES", *proteins["name"]]
+    smiles = frame["SMILES"]
+    cached = pd.DataFrame(columns=columns)
+    if path.is_file():
+        # UGT와 SULT의 1A1 두 열을 원래 위치 그대로 유지
+        header = pd.read_csv(path, header=None, nrows=1, dtype=str, keep_default_na=False)
+        if header.iloc[0].tolist() != columns:
+            raise ValueError("Affinity columns must match the ordered protein panel")
+        cached = pd.read_csv(path, dtype={"SMILES": str}, keep_default_na=False)
+        cached.columns = columns
+        if cached["SMILES"].duplicated().any():
+            raise ValueError("Duplicate SMILES in affinity table")
+        values = cached.iloc[:, 1:].apply(pd.to_numeric, errors="coerce")
+        cached = pd.concat([cached[["SMILES"]], values], axis=1)
+        invalid = ~np.isfinite(values.to_numpy()).all(axis=1)
+        cached = cached[~(invalid & cached["SMILES"].isin(smiles))]
+
+    missing = smiles[~smiles.isin(cached["SMILES"])].drop_duplicates().reset_index(drop=True)
+    if len(missing):
+        fresh = calculate(missing.to_frame())
+        if (
+            list(fresh.columns) != columns
+            or not np.array_equal(fresh["SMILES"], missing)
+            or not np.isfinite(fresh.iloc[:, 1:].to_numpy()).all()
+        ):
+            raise ValueError("Invalid DTI predictions")
+        cached = pd.concat([cached, fresh], ignore_index=True) if len(cached) else fresh
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as stream:
+            cached.to_csv(stream, index=False)
+        Path(stream.name).replace(path)
+
+    return cached.set_index("SMILES").reindex(smiles).reset_index()
+
+
 # 각 분자와 모든 기준 단백질 사이의 결합값 계산
+@torch.inference_mode()
 def predict_BindingAffinity(
     model, chem_tokenizer,
     prot_tokenizer, df_chem,
@@ -213,8 +280,17 @@ def transform_features(features, preprocessing):
     return values.astype(np.float32)  # 입력값의 계산 정밀도를 실수형으로 통일
 
 
+# 이전 Trainer 가중치는 로그 청소율을 직접 예측
+def restore_log_clearance(values, preprocessing):
+    if not preprocessing or "label_scale" not in preprocessing:
+        return values
+    return (values - preprocessing["label_offset"]) / preprocessing["label_scale"]
+
+
 # 단일 분자의 결합값을 먼저 계산한 뒤 청소율 예측
-def predict_clearance(SMILES, preloaded_models=None, config=None, output_dir=None):
+def predict_clearance(
+    SMILES, preloaded_models=None, config=None, output_dir=None, *, logp=None, fup=None,
+):
     ## -- 비어 있지 않은 분자 구조 문자열인지 확인 -- ##
     if not isinstance(SMILES, str) or not SMILES.strip():
         raise ValueError("A non-empty SMILES string is required")
@@ -222,16 +298,17 @@ def predict_clearance(SMILES, preloaded_models=None, config=None, output_dir=Non
     ## -- 미리 준비한 모델이 있으면 다시 읽지 않고 재사용 -- ##
     models = load_clearance_models(config) if preloaded_models is None else preloaded_models
     config = models["config"]
-    raw = pd.DataFrame({"SMILES": [SMILES], "Clint": [0.0]})
-
-    ## -- 단일 분자 문자열로 구성할 수 있는 입력 방식만 허용 -- ##
-    if config.get("feature_type", "default") != "default":
-        raise ValueError(
-            "Single-SMILES inference supports feature_type=default; "
-            "physical features require a table"
-        )
-
-    frame, _, _ = norm_dataset(raw, "default", scale=False, augmentation=False)
+    frame = pd.DataFrame({"SMILES": [SMILES], "Clint": [0.0]})
+    feature_type = config.get("feature_type", "default").lower()
+    if feature_type == "features":
+        if logp is None or fup is None or not np.isfinite([logp, fup]).all():
+            raise ValueError("The DTI + LogP/Fup model requires finite logp and fup")
+        if not 0 <= fup <= 1:
+            raise ValueError("fup must be a fraction between 0 and 1")
+        frame["logP"] = logp
+        frame["Fup"] = fup
+    elif feature_type != "default" or logp is not None or fup is not None:
+        raise ValueError("Use default for SMILES alone or features for SMILES + LogP/Fup")
 
     ## -- 결과 위치를 지정한 경우 분자별 중간 파일 경로 준비 -- ##
     result_file = None
@@ -241,12 +318,19 @@ def predict_clearance(SMILES, preloaded_models=None, config=None, output_dir=Non
         result_file = Path(output_dir) / "clearance_affinity" / f"pred_result_{digest}.csv"
 
     ## -- 첫 단계: 기준 단백질별 결합값 계산 -- ##
-    affinities = predict_BindingAffinity(
-        models["biomarker_model"], models["chem_tokenizer"],
-        models["prot_tokenizer"], frame,
-        models["df_protData"], result_file,
-        config,
-    )
+    proteins = models["df_protData"]
+    path = models.get("affinity_path") or affinity_path(config, proteins)
+
+    def calculate(missing):
+        return predict_BindingAffinity(
+            models["biomarker_model"], models["chem_tokenizer"], models["prot_tokenizer"],
+            missing, proteins, None, config,
+        )
+
+    affinities = resolve_affinities(frame, proteins, path, calculate)
+    if result_file is not None:
+        result_file.parent.mkdir(parents=True, exist_ok=True)
+        affinities.to_csv(result_file, index=False)
 
     ## -- 학습 때와 같은 열 순서와 범위로 청소율 입력 구성 -- ##
     features = transform_features(make_features(frame, affinities), models.get("preprocessing"))
@@ -265,14 +349,17 @@ def predict_clearance(SMILES, preloaded_models=None, config=None, output_dir=Non
     )
 
     predictions = trainer.predict(dataset).predictions.reshape(-1)
+    predictions = restore_log_clearance(predictions, models.get("preprocessing"))
 
     return pd.DataFrame({"SMILES": frame["SMILES"], "predict": predictions}), predictions
 
 
 # 예측값을 원래 청소율 크기로 복원하여 외부 프로그램에 반환
-def run_clearance(input_smiles, preloaded_models, output_dir=None):
+def run_clearance(input_smiles, preloaded_models, output_dir=None, *, logp=None, fup=None):
     ## -- 로그 크기의 예측값과 분자별 결과 표 생성 -- ##
-    frame, predictions = predict_clearance(input_smiles, preloaded_models, output_dir=output_dir)
+    frame, predictions = predict_clearance(
+        input_smiles, preloaded_models, output_dir=output_dir, logp=logp, fup=fup,
+    )
 
     ## -- 학습에서 적용한 로그 변환을 되돌려 반환 열 구성 -- ##
     frame["predict"] = np.expm1(predictions)

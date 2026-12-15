@@ -19,7 +19,7 @@
   "test_rate": 0.2,
   "max_epoch": 20,
   "batch_size": 32,
-  "num_workers": 16,
+  "num_workers": 0,
   "act_func": [
     "relu",
     "relu",
@@ -33,6 +33,6 @@
   "gradient_accumulation_steps": 1,
   "report_to": [],
   "validation_rate": 0.2,
-  "output_dir": "results/clearance_trainer",
+  "output_dir": "results/clearance_dti",
   "lr_scheduler_type": "constant"
 }
