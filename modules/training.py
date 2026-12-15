@@ -39,7 +39,6 @@ def save_pt_model(model, directory, name="model", state_dict=None):
 
 ## -- 기본 학습 도구의 가중치 저장 형식 교체 -- ##
 class ClearanceTrainer(Trainer):
-    # 가중치와 학습 실행 설정을 나누어 저장
     def _save(self, output_dir=None, state_dict=None):
         directory = Path(output_dir or self.args.output_dir)
 
@@ -49,20 +48,16 @@ class ClearanceTrainer(Trainer):
         ## -- 실행 조건을 검토할 수 있는 문서 저장 -- ##
         (directory / "training_args.json").write_text(self.args.to_json_string(), encoding="utf-8")
 
-    # 학습 재개에 사용할 저장 가중치 복원
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
         model = self.model if model is None else model
 
-        # 저장된 모델 객체 대신 가중치 목록만 읽기
         state = torch.load(
             Path(resume_from_checkpoint) / "model.pt", map_location="cpu",
             weights_only=True,
         )
 
-        # 빠진 항목이나 불필요한 항목이 있으면 복원 중단
         model.load_state_dict(state, strict=True)
 
-    # 검증 결과가 가장 좋은 저장 가중치 복원
     def _load_best_model(self):
         self._load_from_checkpoint(self.state.best_model_checkpoint)
 
@@ -80,33 +75,21 @@ def compute_regression_metrics(prediction):
         "mse": mse,
         "rmse": mse ** 0.5,
         "mae": float(mean_absolute_error(labels, predicted)),
-
-        # 정답이 하나뿐이면 설명력 계산 생략
         "r2": float(r2_score(labels, predicted)) if len(labels) > 1 else 0.0,
     }
 
 
 # 장치·입력 묶음·저장 조건을 학습 도구의 설정으로 변환
 def build_training_args(config, training=True):
-    ## -- 실행 장치와 사용 가능 여부 확인 -- ##
     device = config.get("device", "cuda")
-
-    if device not in {"cpu", "cuda"}:
-        raise ValueError("device must be cpu or cuda; select GPUs with CUDA_VISIBLE_DEVICES")
-
-    # 요청한 장치를 사용할 수 없으면 다른 장치로 자동 전환하지 않기
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is requested but unavailable in this Python environment")
-
-    ## -- 계산에 사용할 숫자 정밀도 확인 -- ##
     precision = config.get("precision", "fp32")
+    if device not in {"cpu", "cuda"} or precision not in {"fp32", "fp16", "bf16"}:
+        raise ValueError("Expected cpu/cuda and fp32/fp16/bf16")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is requested but unavailable")
 
-    if precision not in {"fp32", "fp16", "bf16"}:
-        raise ValueError("precision must be fp32, fp16 or bf16")
-
-    ## -- 학습과 예측에서 함께 사용하는 실행 조건 -- ##
+    batch_size = config.get("batch_size", 16)
     options = dict(
-        # 실행 위치와 관계없이 기본 결과를 프로젝트 안에 저장
         output_dir=config.get(
             "output_dir", str(Path(__file__).resolve().parents[1] / "results/trainer"),
         ),
@@ -116,15 +99,13 @@ def build_training_args(config, training=True):
         bf16=precision == "bf16",
 
         ## -- 장치별 입력 수와 갱신 간격 -- ##
-        per_device_train_batch_size=config.get("batch_size", 16),
-        per_device_eval_batch_size=config.get("eval_batch_size", config.get("batch_size", 16)),
+        per_device_train_batch_size=batch_size,
+        per_device_eval_batch_size=config.get("eval_batch_size", batch_size),
         gradient_accumulation_steps=config.get("gradient_accumulation_steps", 1),
         dataloader_num_workers=config.get("num_workers", 0),
 
         ## -- 실행 재현과 기록 방법 -- ##
         seed=config.get("num_seed", 510), report_to=config.get("report_to", []),
-
-        # 단백질 입력과 추가 수치 열을 자동 삭제하지 않기
         remove_unused_columns=False,
     )
 
@@ -132,18 +113,17 @@ def build_training_args(config, training=True):
     if training:
         options.update(
             ## -- 반복 횟수와 가중치 갱신 방법 -- ##
-            # 지정한 경우 반복 횟수보다 먼저 적용
             num_train_epochs=config.get("max_epoch", 20), max_steps=config.get("max_steps", -1),
             learning_rate=config.get("lr", 5e-5), optim="adamw_torch",
-            lr_scheduler_type=config.get("lr_scheduler_type", "constant"),  # 기본은 갱신 크기 유지
+            lr_scheduler_type=config.get("lr_scheduler_type", "constant"),
 
             ## -- 전체 학습 데이터를 한 번 처리한 뒤 평가·저장 -- ##
             eval_strategy="epoch", save_strategy="epoch",
-            load_best_model_at_end=True,  # 마지막 저장본 대신 검증 결과가 가장 좋은 모델 복원
+            load_best_model_at_end=True,
 
             ## -- Lightning과 같은 검증 평균제곱오차 기준 -- ##
             metric_for_best_model="mse", greater_is_better=False, max_grad_norm=0.0,
-            save_total_limit=2,  # 학습 중 저장본의 보관 수 제한
+            save_total_limit=2,
         )
 
     return TrainingArguments(**options)
@@ -154,8 +134,8 @@ def run_training(model, train_dataset, eval_dataset, collator, config, resume_fr
     ## -- 무작위 처리의 시작 조건 고정 -- ##
     set_seed(config.get("num_seed", 510))
 
-    # Lightning과 같은 AdamW 기본값을 모든 학습 대상에 적용
     args = build_training_args(config)
+    # 기존 Lightning 모델과 동일한 AdamW 기본값 적용
     optimizer = torch.optim.AdamW(
         (p for p in model.parameters() if p.requires_grad), lr=args.learning_rate,
     )
@@ -180,7 +160,7 @@ def run_training(model, train_dataset, eval_dataset, collator, config, resume_fr
 
 # 학습 설정을 읽어 데이터 준비부터 평가·저장까지 실행
 def train_clearance(config_path, resume_from_checkpoint=None):
-    # 학습 실행 시 공통 예측 기능을 연결하여 서로의 초기화를 기다리는 상황 방지
+    # Trainer와 예측 모듈 간 순환 참조 방지
     from clearance_ft.modules.prediction import (
         affinity_path, load_biomarker, make_features, resolve_affinities,
         predict_BindingAffinity, resolve_path,
@@ -192,7 +172,8 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     if not cfg_file.is_file():
         cfg_file = resolve_path(config_path)
     config = json.loads(cfg_file.read_text())
-    set_seed(config.get("num_seed", 510))
+    seed = config.get("num_seed", 510)
+    set_seed(seed)
 
     ## -- 이후 생성할 결과를 모을 저장 위치 확정 -- ##
     output_dir = resolve_path(config.get("output_dir", "results/clearance_trainer"))
@@ -200,32 +181,24 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     config["output_dir"] = str(output_dir)
 
     ## -- 학습 원본 경로를 설정에서 조합 -- ##
-    data_path = (
-        resolve_path(config["data_folder"])
-        / config["train_dataType"]
-        / config["train_file"]
-    )
+    data_path = resolve_path(config["data_folder"]) / config["train_dataType"] / config["train_file"]
 
     ## -- 정답의 로그 변환과 사용할 물성 열 선택 -- ##
     frame, _, _ = norm_dataset(
         pd.read_csv(data_path), config.get("feature_type", "default"),
-
-        # 평가 데이터를 보기 전에 변환 기준 계산과 행 복제 보류
         scale=False, augmentation=False,
     )
 
     ## -- 같은 분자가 학습과 평가에 겹치지 않도록 분리 -- ##
     train_smiles, test_smiles = train_test_split(
-        # 전체 분자 중 최종 평가용으로 남길 비율
         frame["SMILES"].drop_duplicates().to_numpy(), test_size=config.get("test_rate", 0.2),
-        random_state=config.get("num_seed", 510),  # 실행을 반복해도 같은 분자로 분리
+        random_state=seed,
     )
 
     ## -- 학습 후보 안에서 모델 선택용 검증 분자 추가 분리 -- ##
     train_smiles, valid_smiles = train_test_split(
-        # 학습 후보 안에서 검증용으로 남길 비율
         train_smiles, test_size=config.get("validation_rate", 0.2),
-        random_state=config.get("num_seed", 510),  # 실행을 반복해도 같은 분자로 분리
+        random_state=seed,
     )
 
     ## -- 원본 표에서 각 묶음에 속하는 행 위치 기록 -- ##
@@ -251,19 +224,17 @@ def train_clearance(config_path, resume_from_checkpoint=None):
             missing, proteins, None, config,
         )
 
-    affinity = resolve_affinities(frame, proteins, affinity_path(config, proteins), calculate)
+    affinity = resolve_affinities(frame, proteins, affinity_path(config), calculate)
     affinity.to_csv(output_dir / "affinity.csv", index=False)
     features = make_features(frame, affinity)
     preprocessing = dict(
-        # 이후 예측에서 검사할 입력 열 순서 / 추가 수치의 범위를 맞출지 여부
         feature_columns=list(features.columns), scale=config.get("scale", False),
 
         ## -- 정답 변환 방식과 입력 물성 종류 기록 -- ##
-        # 최종 결과를 원래 크기로 돌리기 위한 정답 변환 기록 / 사용할 추가 물성 묶음 구분
         label_transform="log1p", feature_type=config.get("feature_type", "default"),
     )
 
-    # Lightning에서는 결합값을 붙이기 전에 청소율과 물성만 변환
+    # DTI 결합값은 유지하고 학습용 청소율과 물성만 변환
     labels = frame["Clint"].to_numpy()
     if preprocessing["scale"]:
         scaler = MinMaxScaler().fit(frame.iloc[indices["train"], 1:])
@@ -281,7 +252,6 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     if config.get("augmentation", False):
         train_indices = indices["train"]
 
-        # 로그 변환된 정답이 4.5 이상인 학습 행을 한 번 더 사용
         indices["train"] = np.concatenate((
             train_indices,
             train_indices[frame.iloc[train_indices]["Clint"].to_numpy() >= 4.5],
@@ -290,11 +260,9 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     ## -- 분리한 행과 같은 순서로 분자·정답·추가 수치 연결 -- ##
     datasets = {
         name: ClearanceDataset(
-            # 분리한 행의 순서로 분자 입력 구성
             chem_tokenizer, frame.iloc[index]["SMILES"],
-            # 같은 행의 변환된 정답값 연결
             config["chem_max"], labels=labels[index],
-            features=values[index],  # 같은 행의 변환된 추가 수치 연결
+            features=values[index],
         )
         for name, index in indices.items()
     }
@@ -307,27 +275,21 @@ def train_clearance(config_path, resume_from_checkpoint=None):
 
     ## -- 입력 크기와 선택한 예측 방식에 맞는 모델 설정 준비 -- ##
     settings = dict(
-        # 청소율을 계산할 예측 방식 선택 / 저장할 모델 설정의 가중치 갱신 크기
         model_type=config.get("model_type", "mlp"), lr=config.get("lr", 5e-5),
-        dropout=config.get("dropout", 0.1),  # 일부 중간값을 제외하여 과도한 학습 완화
+        dropout=config.get("dropout", 0.1),
 
         ## -- 분자 모델과 추가 수치의 실제 크기 -- ##
-        # 설정의 추정값 대신 실제 입력 열 수 사용
         model_name=config["chem_model"], feature_length=values.shape[1],
-        act_func=act_func,  # 계산 층 사이에서 적용할 중간값 변환 방법
+        act_func=act_func,
     )
 
-    # 별도로 지정한 내부 모델 구성이 있으면 기본값에 적용
     settings.update(config.get("model_settings", {}))
     model = build_clearance_model(settings)
 
     ## -- 학습·검증 데이터를 연결하여 신규 학습 또는 학습 재개 -- ##
     trainer = run_training(
-        # 가중치 갱신에 사용할 데이터
         model, datasets["train"],
-        # 가중치 갱신 없이 모델 선택에 사용할 데이터 / 묶음을 만들 때만 입력 길이 맞춤
         datasets["validation"], ClearanceCollator(chem_tokenizer),
-        # 지정된 경우 이전 학습 상태를 이어서 사용
         config, resume_from_checkpoint,
     )
 
@@ -340,7 +302,6 @@ def train_clearance(config_path, resume_from_checkpoint=None):
     result["Clint"] = np.expm1(frame.iloc[indices["test"]]["Clint"].to_numpy())
     result["predict"] = np.expm1(restore_log_clearance(prediction.predictions.reshape(-1), preprocessing))
 
-    # 계산할 수 없는 값이나 무한대가 있으면 최종 저장 중단
     if not np.isfinite(result[["Clint", "predict"]].to_numpy()).all():
         raise ValueError("Non-finite clearance predictions; check the model before export")
 
@@ -367,8 +328,8 @@ def train_clearance(config_path, resume_from_checkpoint=None):
                 "torch": torch.__version__,
                 "transformers": version("transformers"),
                 "accelerate": version("accelerate"),
-                "cuda_runtime": torch.version.cuda,  # 드라이버 표시와 별개인 내장 실행 환경 버전
-                "device": str(trainer.args.device),  # 실제 계산에 사용한 장치 기록
+                "cuda_runtime": torch.version.cuda,
+                "device": str(trainer.args.device),
             },
             indent=2,
         ))
@@ -376,7 +337,6 @@ def train_clearance(config_path, resume_from_checkpoint=None):
         ## -- 원래 크기의 예측 결과와 데이터 분리 내역 저장 -- ##
         result.to_csv(output_dir / "predictions.csv", index=False)
 
-        # 추가 복제된 학습 행도 실제 사용한 순서대로 기록
         for name, index in indices.items():
             frame.iloc[index][["SMILES"]].to_csv(output_dir / f"{name}_split.csv", index=False)
 

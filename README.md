@@ -57,9 +57,9 @@ python -m clearance_ft.main_trainer --config config/1_config_train.json
 - `CUDA_VISIBLE_DEVICES`: 사용할 실제 장치 번호; 설정의 `device`는 `cuda` 또는 `cpu`.
 - `precision`(계산 정밀도): `fp32`, `fp16`, `bf16`. `batch_size`는 장치당 학습 입력 수, `eval_batch_size`는 장치당 평가 입력 수, `gradient_accumulation_steps`는 여러 묶음의 기울기를 모아 갱신할 횟수.
 - 학습 원본: `data_folder/train_dataType/train_file` (`config/1_config_train.json` 기본값은 `train_dataType=""`, `./dataset/train.csv`); 기본 열은 `SMILES`(분자 구조 문자열), `Clint`(청소율 정답값). 추가 물성 입력은 `utils/preprocess.py`의 열 정의 참조. `--config`는 현재 작업 디렉터리 또는 `clearance_ft/` 기준 상대 경로를 모두 지원.
-- 학습과 예측에서 `affinity_folder/affinity_<hash>.csv` 공유. DTI(약물·단백질 상호작용) 가중치, 모델 설정, 단백질 이름·서열·순서, 입력 길이에 따라 파일 구분.
+- 학습과 예측에서 `affinity_folder/affinity.csv` 공유. 기본 파일이 없고 이전 `affinity_*.csv` 표가 하나만 있으면 해당 표 재사용. DTI 가중치나 효소 서열 변경 시 새 `affinity_file` 지정 필요.
 - SMILES 문자열이 정확히 일치하고 모든 결합값이 유효한 행만 재사용. 새 분자는 효소별로 계산한 뒤 표에 추가. 같은 이름의 UGT·SULT 1A1은 열 위치로 구분.
-- `affinity_file`을 직접 지정하면 해당 파일을 읽고 갱신. 이 경우 모델 버전별 자동 분리 없이 지정한 표 사용. 첫 열은 `SMILES`, 이후 열은 단백질 표 순서와 일치해야 하며 분자별 한 행 필요.
+- `affinity_file`을 직접 지정하면 해당 파일을 읽고 갱신. 첫 열은 `SMILES`, 이후 열은 단백질 표 순서와 일치해야 하며 분자별 한 행 필요.
 - 같은 분자가 학습·검증·평가에 겹치지 않도록 분리. 값의 범위를 맞추는 기준은 학습 묶음에서만 계산하고 검증·평가에 재사용. 데이터 복제는 학습 묶음에만 적용.
 - 정답값은 `log1p`(값에 1을 더한 뒤 로그 계산)로 변환. 신규 학습의 `scale`은 로그 청소율과 추가 물성에 적용. DTI 결합값은 원래 값 유지. 기존 가중치는 함께 저장된 전처리 설정 적용.
 - `model_type`: `mlp`(여러 층의 계산으로 값 예측), `encoder`(입력 간 관계를 종합), `decoder`(분자와 추가 입력의 관계를 계산).
@@ -102,7 +102,7 @@ python -m clearance_ft.main_prediction --smiles CCO --config config/0_predict.js
 - 25개 입력 모델은 예측 설정도 `feature_type=features`로 지정하고 해당 학습 결과 세 파일 사용. 명령행에서 `--logp`와 `--fup`(0~1) 모두 전달. Python에서는 `run_clearance(smiles, models, logp=logp, fup=fup)` 사용.
 - 기존 외부 호출 유지: `load_clearance_models()`, `run_clearance(input_smiles, preloaded_models, output_dir=None)`. `run_clearance()`는 비어 있지 않은 단일 `str` SMILES만 허용(배치/리스트 미지원).
 - 레거시 `utils/plot.py`의 정적 이미지 내보내기(`kaleido==1.2.0`)는 시스템에 Chrome/Chromium 실행 파일이 있을 때 동작.
-- 반환 열: `SMILES`(분자 구조 문자열), `predict`(원래 크기의 청소율 예측값), `Clint`(같은 예측값). `output_dir`를 지정하면 중간 결합값도 저장.
+- 반환 열: `SMILES`(분자 구조 문자열), `predict`(원래 크기의 청소율 예측값), `Clint`(같은 예측값). `output_dir`를 지정하면 최근 예측의 결합값을 `clearance_affinity/pred_result.csv`에 저장.
 - 입력 길이는 `chem_max`, `prot_max`를 넘으면 자르며, 각 묶음의 최대 길이에 맞춰 빈 위치 추가.
 
 ## 검증·백업 범위
