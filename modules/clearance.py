@@ -10,7 +10,7 @@ from clearance_ft.modules.models import (
 )
 
 
-## -- Lightning MLP와 동일한 분자·효소 특징 결합 -- ##
+## -- 분자 벡터와 수치 인코더의 평균 벡터를 결합하는 MLP -- ##
 class clearanceMLPModel(nn.Module):
     # 분자 모델·추가 수치 모델·최종 예측 층 구성
     def __init__(self,
@@ -18,7 +18,6 @@ class clearanceMLPModel(nn.Module):
         model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
         act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
         chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
-        feature_encoding="broadcast",  # 기존 가중치 복원 방식은 유지
     ):
         super().__init__()
 
@@ -37,9 +36,6 @@ class clearanceMLPModel(nn.Module):
         )
 
         self.feature_length = feature_length
-        if feature_encoding not in {"broadcast", "linear_projection"}:
-            raise ValueError("Unknown numeric feature encoding")
-        self.feature_encoding = feature_encoding
 
         ## -- 가중치와 함께 저장할 모델 재생성 조건 -- ##
         self.model_settings = dict(
@@ -47,7 +43,6 @@ class clearanceMLPModel(nn.Module):
             model_type="mlp", lr=lr,
             dropout=dropout, model_name=model_name,
             feature_length=feature_length, act_func=act_func,
-            feature_encoding=feature_encoding,
 
             ## -- 복원 시 원본 가중치 대신 저장된 가중치 사용 -- ##
             initialize_pretrained=False, chem_config=self.model.config.to_dict(),
@@ -64,8 +59,7 @@ class clearanceMLPModel(nn.Module):
             self.feature_model = BertModel(config)
             self.model_settings["feature_config"] = config.to_dict()
             feature_hidden_size = config.hidden_size
-            if feature_encoding == "linear_projection":
-                self.feature_projection = nn.Linear(1, feature_hidden_size)
+            self.feature_projection = nn.Linear(1, feature_hidden_size)
         else:
             # 분자 정보만 사용할 때는 추가 입력 크기 제외
             feature_hidden_size = 0
@@ -90,17 +84,9 @@ class clearanceMLPModel(nn.Module):
             if features is None or features.shape != (input_ids.shape[0], self.feature_length):
                 raise ValueError(f"Expected {self.feature_length} features per SMILES")
 
-            # 여러 장치에 복제된 모델에서도 읽을 수 있는 가중치로 자료형 확인
-            dtype = self.feature_model.embeddings.position_embeddings.weight.dtype
-
-            ## -- 선택한 방식으로 수치 입력 표현 생성 -- ##
-            scalar = features.to(dtype).unsqueeze(-1)
-            if self.feature_encoding == "linear_projection":
-                embedded = self.feature_projection(scalar)
-            else:
-                # Lightning과 같이 위치별 값 하나를 BERT의 위치·유형 벡터에 더함
-                embedded = scalar
-
+            # 각 결합값과 물성값을 한 개의 BERT 입력 벡터로 변환
+            scalar = features.to(self.feature_projection.weight.dtype).unsqueeze(-1)
+            embedded = self.feature_projection(scalar)
             feature_hidden = self.feature_model(inputs_embeds=embedded).last_hidden_state
 
         # 분자 정보만 사용하는 모델에 추가 수치가 들어오면 중단
@@ -113,11 +99,13 @@ class clearanceMLPModel(nn.Module):
     def forward(self, input_ids, attention_mask=None, features=None, labels=None):
         ## -- 분자 정보와 추가 수치 정보 계산 -- ##
         hidden, feature_hidden = self.encode_inputs(input_ids, attention_mask, features)
-        outputs = hidden[:, 0]
+        smiles_cls = hidden[:, 0, :]
+        outputs = smiles_cls
 
-        # 효소별 결합값을 각각 BERT에 통과시킨 뒤 표현 벡터의 평균과 분자 CLS 결합
+        # DTI와 물성값을 함께 인코딩한 BERT의 마지막 출력만 위치별로 평균
         if feature_hidden is not None:
-            outputs = torch.cat((outputs, feature_hidden.mean(1)), dim=-1)
+            pooled_features = feature_hidden.mean(dim=1)
+            outputs = torch.cat((smiles_cls, pooled_features), dim=-1)
 
         ## -- 세 계산 층을 거쳐 최종 청소율 계산 -- ##
         outputs = self.output_decoder3(self.output_decoder2(self.output_decoder1(outputs)))
@@ -135,14 +123,13 @@ class clearanceEncoderModel(clearanceMLPModel):
         act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
         chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
         num_heads=2, num_layers=18,  # 관계 계산을 나눌 수와 반복 층수
-        feature_encoding="broadcast",
     ):
         ## -- 분자·추가 수치 입력을 처리하는 공통 계산부 준비 -- ##
         super().__init__(
             lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
             model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
             act_func, initialize_pretrained=initialize_pretrained,
-            chem_config=chem_config, feature_config=feature_config, feature_encoding=feature_encoding,
+            chem_config=chem_config, feature_config=feature_config,
         )
 
         ## -- 두 정보를 한 입력으로 연결할 수 있는 크기인지 확인 -- ##
@@ -194,7 +181,6 @@ class clearanceDecoderModel(clearanceMLPModel):
         act_func="relu", initialize_pretrained=True,  # 중간값 변환과 원본 가중치 사용 여부
         chem_config=None, feature_config=None,  # 분자·추가 수치 모델의 저장 구성
         num_heads=2, num_layers=18,  # 관계 계산을 나눌 수와 반복 층수
-        feature_encoding="broadcast",
     ):
         ## -- 이 예측 방식에 필요한 추가 수치 사용 여부 확인 -- ##
         if not feature_length:
@@ -205,7 +191,7 @@ class clearanceDecoderModel(clearanceMLPModel):
             lr, dropout,  # 갱신 크기와 일부 중간값을 제외할 비율
             model_name, feature_length,  # 분자 모델과 추가 수치 사용 조건
             act_func, initialize_pretrained=initialize_pretrained,
-            chem_config=chem_config, feature_config=feature_config, feature_encoding=feature_encoding,
+            chem_config=chem_config, feature_config=feature_config,
         )
 
         ## -- 분자와 추가 수치의 정보 크기 일치 확인 -- ##
@@ -240,6 +226,8 @@ class clearanceDecoderModel(clearanceMLPModel):
 def build_clearance_model(settings):
     ## -- 원본 설정을 바꾸지 않고 예측 방식 이름 분리 -- ##
     settings = dict(settings)
+    if settings.get("feature_encoding") == "linear_projection":
+        del settings["feature_encoding"]
     model_type = settings.pop("model_type", "mlp").lower()
 
     ## -- 예측 방식과 실제 구현 연결 -- ##

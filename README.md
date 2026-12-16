@@ -63,6 +63,7 @@ python -m clearance_ft.main_trainer --config config/1_config_train.json
 - 같은 분자가 학습·검증·평가에 겹치지 않도록 분리. 값의 범위를 맞추는 기준은 학습 묶음에서만 계산하고 검증·평가에 재사용. 데이터 복제는 학습 묶음에만 적용.
 - 정답값은 `log1p`(값에 1을 더한 뒤 로그 계산)로 변환. 신규 학습의 `scale`은 로그 청소율과 추가 물성에 적용. DTI 결합값은 원래 값 유지. 기존 가중치는 함께 저장된 전처리 설정 적용.
 - `model_type`: `mlp`(여러 층의 계산으로 값 예측), `encoder`(입력 간 관계를 종합), `decoder`(분자와 추가 입력의 관계를 계산).
+- DTI 결합값과 물성값 각각을 공유 선형층으로 768차원 벡터로 변환한 뒤, 사전학습 가중치 없이 초기화한 BERT에 입력. MLP는 마지막 출력 벡터들의 평균을 SMILES 대표 벡터와 연결하고, Encoder는 모든 출력 벡터를 SMILES 대표 벡터 뒤에 연결.
 - `model_settings`에서 모델 구성 변경 가능. `chem_config`·`feature_config`는 Transformers 모델 설정 사전, `initialize_pretrained`는 기존 학습 가중치로 초기화할지 지정. 뒤의 두 모델은 `num_heads`(관계 계산을 나눌 수), `num_layers`(계산 층수)도 지원.
 - `config/1_config_sweep.json`은 여러 설정 후보를 기록한 참고 파일이며 직접 학습 입력은 단일 값의 `config/1_config_train.json` 사용.
 
@@ -88,7 +89,7 @@ python -m clearance_ft.main_trainer --config config/1_config_train.json \
 
 ## 예측
 
-별도 준비 파일: `checkpoint/biomarker.pt`, `checkpoint/main_dti.pt`, `dataset/liver_aas.csv`.
+별도 준비 파일: `checkpoint/biomarker.pt`, `checkpoint/main.pt`, `dataset/liver_aas.csv`.
 단백질 표에는 `name`, `aas`, `type` 열 필요. 가중치·모델 구성·단백질 순서의 일치 필요.
 
 ```bash
@@ -96,7 +97,7 @@ CUDA_VISIBLE_DEVICES=5 PYTHONPATH="$(dirname "$PWD")${PYTHONPATH:+:$PYTHONPATH}"
 python -m clearance_ft.main_prediction --smiles CCO --config config/0_predict.json --output_dir ./results
 ```
 
-- 기본 구성은 `checkpoint/main_dti.pt`, `main_dti_hparams.json`, `preprocessing_dti.json` 사용. 이전 `main.pt` 사용 시 `main_hparams.json`, `preprocessing.json`과 함께 지정.
+- 기본 구성은 `checkpoint/main.pt`, `checkpoint/main_hparams.json`, `checkpoint/preprocessing.json` 사용. DTI 23개를 BERT로 인코딩한 뒤 평균 벡터를 SMILES 대표 벡터와 연결해 MLP에 입력.
 - 새 학습 결과 사용 시 예측 설정에 `clearance_checkpoint`, `clearance_hparams`, `preprocessing_file`을 각각 새 `main.pt`, `main_hparams.json`, `preprocessing.json` 경로로 지정.
 - 필요 시 `biomarker_checkpoint`·`biomarker_hparams`도 지정. 설정 안의 상대 경로는 저장소 기준.
 - 25개 입력 모델은 예측 설정도 `feature_type=features`로 지정하고 해당 학습 결과 세 파일 사용. 명령행에서 `--logp`와 `--fup`(0~1) 모두 전달. Python에서는 `run_clearance(smiles, models, logp=logp, fup=fup)` 사용.
@@ -108,7 +109,7 @@ python -m clearance_ft.main_prediction --smiles CCO --config config/0_predict.js
 ## 검증·백업 범위
 
 - 작은 모델로 GPU 학습·평가, `.pt` 복원 후 예측 일치, 학습 재개, 두 단계 예측 경로 검증.
-- 기존 실제 `biomarker.pt`·`main.pt`의 가중치 목록 엄격 일치와 단일 분자 GPU 예측 성공.
+- `biomarker.pt`·`main.pt` 가중치 복원 및 단일 분자 GPU 예측 확인.
 - 기본 가중치의 입력 수는 23개. 학습 당시 입력 수와 전처리 열 순서가 일치하는 경우에만 예측.
 - 작은 모델 반복 예측의 시간과 장치 메모리 변화 확인. 전체 학습 품질·장시간 실행·메모리 부족 문제의 해결은 검증 범위에서 제외.
 - 가중치·데이터셋(학습·평가 데이터)·`fedavg`·보고서·로그·결과물은 기존 `.gitignore`에 따라 백업 제외.
